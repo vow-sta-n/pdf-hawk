@@ -113,7 +113,7 @@ class _SettingsPageState extends State<SettingsPage>
     if (value) {
       final granted = await FolderStorageService.ensureStoragePermission();
       if (!granted && Platform.isAndroid) {
-        plainToast(msg: "Please grant All Files Access in Device Settings");
+        plainToast(msg: "Device-wide browsing is off");
       }
     } else {
       plainToast(msg: "To disable permissions, please open Device Settings");
@@ -675,8 +675,8 @@ class _SettingsPageState extends State<SettingsPage>
                       theme: theme,
                     ),
                     _buildPermissionSwitchTile(
-                      title: "Files & Storage Access",
-                      subtitle: "Read, modify, import photos, and save PDFs",
+                      title: "Device-wide browsing",
+                      subtitle: "Access all files in shared storage to find and manage documents",
                       icon: Icons.folder_shared_outlined,
                       value: _storagePermissionGranted,
                       onChanged: _toggleStoragePermission,
@@ -1017,7 +1017,7 @@ class _SettingsPageState extends State<SettingsPage>
     SharePlus.instance.share(
       ShareParams(
         text:
-            "Check out PDF Hawk - The ultimate PDF Reader, Editor & Scanner app! Download now: https://play.google.com/store/apps/details?id=com.novaturient.pdfhawk",
+            "Try PDF Hawk on Android\nhttps://play.google.com/store/apps/details?id=com.novaturients.pdfhawk",
       ),
     );
   }

@@ -1,0 +1,33 @@
+name: Flutter checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.2'
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.1.0'
+      - name: Check Android signing without release credentials
+        run: |
+          gradle -p android :app:compileDebugKotlin
+          if gradle -p android :app:preReleaseBuild > signing.log 2>&1; then
+            echo "Release configuration unexpectedly accepted missing credentials"
+            exit 1
+          fi
+          cat signing.log
+          grep -F "Missing release signing settings in android/key.properties" signing.log

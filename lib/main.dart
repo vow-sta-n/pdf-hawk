@@ -7,6 +7,7 @@
  */
 
 import 'package:flutter/material.dart';
+import 'package:pdfhawk/data/res/ui_fonts.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:pdfhawk/data/res/enum.dart';
@@ -46,6 +47,7 @@ void updatePrimaryColor(AppPrimaryColor colorMode, {Color? customColor}) {
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  configureUiFonts();
   IntentService.initialize();
   await Hive.initFlutter();
   Hive.registerAdapter(SettingBoxAdapter());

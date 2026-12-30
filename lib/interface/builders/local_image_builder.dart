@@ -26,12 +26,29 @@ class LocalImageEmbedBuilder extends EmbedBuilder {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 300),
             child: GestureDetector(
-              onTap: () {
-                Navigator.push(
+              onTap: () async {
+                final offset = embedContext.node.documentOffset;
+                String? edited;
+                await Navigator.push(
                   context,
                   MaterialPageRoute(
-                    builder: (context) => ImageViewerPage(imageFile: file),
+                    builder: (context) => ImageViewerPage(
+                      imageFile: file,
+                      onImageEdited: (_, path) => edited = path,
+                    ),
                   ),
+                );
+                if (!context.mounted ||
+                    embedContext.readOnly ||
+                    edited == null ||
+                    edited == imagePath) {
+                  return;
+                }
+                embedContext.controller.replaceText(
+                  offset,
+                  1,
+                  BlockEmbed.image(edited!),
+                  null,
                 );
               },
               child: ClipRRect(

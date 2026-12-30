@@ -6,18 +6,18 @@
  * You may obtain a copy of the License at https://polyformproject.org/licenses/noncommercial/1.0.0
  */
 
-import 'dart:convert';
 import 'dart:io';
+import 'package:pdfhawk/logic/services/docx_import.dart';
 import 'package:community_material_icon/community_material_icon.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hive_flutter/hive_flutter.dart';
+import 'package:pdfhawk/logic/services/writer_recovery.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfhawk/data/class/p_d_f_hawk_icons_icons.dart';
-import 'package:pdfhawk/data/models/writer_document_model.dart';
+import 'package:pdfhawk/logic/services/writer_archive.dart';
 import 'package:pdfhawk/data/res/theme.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/interface/pages/PDFTools/ScanAndCreate/camera_page.dart';
@@ -45,7 +45,7 @@ class CreatePromptBottomSheet extends StatefulWidget {
 class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
   bool _isLoading = true;
   List<File> _savedHawkFiles = [];
-  Map<String, dynamic>? _ongoingDraft;
+  List<String> _drafts = [];
 
   @override
   void initState() {
@@ -56,21 +56,17 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
   Future<void> _loadSavedData() async {
     try {
       final files = await HawkCryptoService.getSavedHawkFiles();
-      Map<String, dynamic>? draft;
-      final box = Hive.box('pdfhawk_box');
-      final draftData = box.get('ongoing_writer_session');
-      if (draftData != null) {
-        if (draftData is Map) {
-          draft = Map<String, dynamic>.from(draftData);
-        } else if (draftData is String) {
-          draft = jsonDecode(draftData) as Map<String, dynamic>;
-        }
+      var drafts = <String>[];
+      try {
+        drafts = await WriterRecovery.list();
+      } catch (_) {
+        if (mounted) plainToast(msg: 'Recovery drafts are unavailable.');
       }
 
       if (mounted) {
         setState(() {
           _savedHawkFiles = files;
-          _ongoingDraft = draft;
+          _drafts = drafts;
           _isLoading = false;
         });
       }
@@ -84,37 +80,29 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
     }
   }
 
-  Future<void> _openHawkFile(File file) async {
-    try {
-      final jsonMap = await HawkCryptoService.readHawkFile(file);
-      final doc = WriterDocumentModel.fromJson(jsonMap);
+  Future<void> _openHawkFile(File file) =>
+      _openWriter(HawkCryptoService.readHawkFile(file));
 
-      if (!mounted) return;
-      Navigator.pop(context);
-      final isAuto = p
-          .basename(file.path)
-          .toLowerCase()
-          .startsWith('autosaved_');
-      Navigator.push(
-        context,
+  Future<void> _openWriter(
+    Future<Map<String, dynamic>> data, {
+    String? recoveryId,
+  }) async {
+    try {
+      final archive = await WriterArchive.open(await data);
+      if (!mounted) {
+        await archive.close();
+        return;
+      }
+      final navigator = Navigator.of(context);
+      navigator.pop();
+      navigator.push(
         MaterialPageRoute(
-          builder: (context) => PdfWriterPage(
-            initialDeltaJson: doc.quillDeltaJson,
-            initialOverlays: doc.overlays,
-            sourceHawkFile: file,
-            isAutoSaved: isAuto,
-          ),
+          builder: (_) =>
+              PdfWriterPage(archive: archive, recoveryId: recoveryId),
         ),
       );
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text("Failed to decrypt .hawk file: $e"),
-            backgroundColor: Colors.redAccent,
-          ),
-        );
-      }
+      if (mounted) plainToast(msg: 'Could not open this draft: $e');
     }
   }
 
@@ -133,7 +121,7 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
         if (ext == '.hawk') {
           await _openHawkFile(file);
         } else if (ext == '.docx') {
-          final deltaJson = PdfWriterPage.parseDocxToDeltaJson(file);
+          final deltaJson = await DocxImport.read(file);
           if (!mounted) return;
           Navigator.pop(context);
           Navigator.push(
@@ -153,26 +141,6 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
           ),
         );
       }
-    }
-  }
-
-  void _openOngoingDraft() {
-    if (_ongoingDraft == null) return;
-    try {
-      final doc = WriterDocumentModel.fromJson(_ongoingDraft!);
-      Navigator.pop(context);
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (context) => PdfWriterPage(
-            initialDeltaJson: doc.quillDeltaJson,
-            initialOverlays: doc.overlays,
-            isAutoSaved: true,
-          ),
-        ),
-      );
-    } catch (e) {
-      debugPrint("Error opening ongoing draft: $e");
     }
   }
 
@@ -277,8 +245,7 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
                             Navigator.push(
                               context,
                               MaterialPageRoute(
-                                builder: (context) =>
-                                    const ImageToPdfPage(),
+                                builder: (context) => const ImageToPdfPage(),
                               ),
                             );
                           },
@@ -363,7 +330,7 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
             Expanded(
               child: _isLoading
                   ? const Center(child: CircularProgressIndicator())
-                  : (_ongoingDraft == null && _savedHawkFiles.isEmpty)
+                  : (_drafts.isEmpty && _savedHawkFiles.isEmpty)
                   ? Center(
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -390,8 +357,8 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
                       physics: const BouncingScrollPhysics(),
                       padding: EdgeInsets.symmetric(horizontal: 8),
                       children: [
-                        // Ongoing Draft Item (If present in Hive)
-                        if (_ongoingDraft != null) ...[
+                        // One recovery record per editing session.
+                        for (final id in _drafts) ...[
                           Container(
                             margin: EdgeInsets.only(bottom: 8.h),
                             decoration: BoxDecoration(
@@ -426,7 +393,7 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
                                 title: Row(
                                   children: [
                                     Text(
-                                      "Ongoing Session Draft",
+                                      "Recovery draft",
                                       style: GoogleFonts.outfit(
                                         fontSize: 14.sp,
                                         fontWeight: FontWeight.bold,
@@ -435,29 +402,12 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
                                             : Colors.black87,
                                       ),
                                     ),
-                                    Gap(8.w),
-                                    Container(
-                                      padding: EdgeInsets.symmetric(
-                                        horizontal: 6.w,
-                                        vertical: 2.h,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: theme.colorScheme.primary,
-                                        borderRadius: allradius(6.r),
-                                      ),
-                                      child: Text(
-                                        "REALTIME",
-                                        style: GoogleFonts.instrumentSans(
-                                          fontSize: 9.sp,
-                                          fontWeight: FontWeight.bold,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
                                   ],
                                 ),
                                 subtitle: Text(
-                                  "Unsaved progress stored in Hive DB",
+                                  DateTime.fromMicrosecondsSinceEpoch(
+                                    int.parse(id),
+                                  ).toString().split('.').first,
                                   style: GoogleFonts.instrumentSans(
                                     fontSize: 11.sp,
                                     color: isDark
@@ -470,7 +420,10 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
                                   size: 14.r,
                                   color: theme.colorScheme.primary,
                                 ),
-                                onTap: _openOngoingDraft,
+                                onTap: () => _openWriter(
+                                  WriterRecovery(id).read(),
+                                  recoveryId: id,
+                                ),
                               ),
                             ),
                           ),
@@ -504,7 +457,7 @@ class _CreatePromptBottomSheetState extends State<CreatePromptBottomSheet> {
                                 ),
                               ),
                               subtitle: Text(
-                                "Encrypted (Hawk) • $sizeStr",
+                                "Editable draft • $sizeStr\n${p.dirname(file.path)}",
                                 style: GoogleFonts.instrumentSans(
                                   fontSize: 11.sp,
                                   color: grey,

@@ -6,9 +6,8 @@
  * You may obtain a copy of the License at https://polyformproject.org/licenses/noncommercial/1.0.0
  */
 
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:pdfhawk/logic/services/page_cache.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfx/pdfx.dart' as pdfx;
@@ -32,8 +31,10 @@ class PdfThumbnailWidget extends StatefulWidget {
 }
 
 class _PdfThumbnailWidgetState extends State<PdfThumbnailWidget> {
-  static final Map<String, Uint8List> _thumbnailCache = {};
-  bool _isLoading = false;
+  static final _thumbnailCache = PageCache(
+    byteLimit: 4 * 1024 * 1024,
+    entryLimit: 256,
+  );
 
   @override
   void initState() {
@@ -50,40 +51,32 @@ class _PdfThumbnailWidgetState extends State<PdfThumbnailWidget> {
   }
 
   Future<void> _loadThumbnail() async {
-    if (_thumbnailCache.containsKey(widget.filePath)) return;
-    if (_isLoading) return;
-
-    _isLoading = true;
+    final path = widget.filePath;
+    if (_thumbnailCache.contains(path)) return;
     try {
-      final file = File(widget.filePath);
-      if (!file.existsSync()) {
-        _isLoading = false;
-        return;
-      }
-
-      final doc = await pdfx.PdfDocument.openFile(widget.filePath);
-      if (doc.pagesCount > 0) {
+      final doc = await pdfx.PdfDocument.openFile(path);
+      try {
+        if (!mounted || widget.filePath != path || doc.pagesCount == 0) return;
         final page = await doc.getPage(1);
-        final rendered = await page.render(
-          width: widget.width * 2.5,
-          height: widget.height * 2.5,
-          format: pdfx.PdfPageImageFormat.jpeg,
-          quality: 85,
-          backgroundColor: '#FFFFFF',
-        );
-        await page.close();
-        if (rendered != null && mounted) {
-          _thumbnailCache[widget.filePath] = rendered.bytes;
-          setState(() {});
+        try {
+          final rendered = await page.render(
+            width: widget.width * 2.5,
+            height: widget.height * 2.5,
+            format: pdfx.PdfPageImageFormat.jpeg,
+            quality: 85,
+            backgroundColor: '#FFFFFF',
+          );
+          if (rendered != null && mounted && widget.filePath == path) {
+            setState(() => _thumbnailCache[path] = rendered.bytes);
+          }
+        } finally {
+          await page.close();
         }
+      } finally {
+        await doc.close();
       }
-      await doc.close();
     } catch (_) {
-      // Fallback gracefully to icon placeholder
-    } finally {
-      if (mounted) {
-        _isLoading = false;
-      }
+      /* fallback icon */
     }
   }
 
@@ -116,11 +109,7 @@ class _PdfThumbnailWidgetState extends State<PdfThumbnailWidget> {
         ),
         child: ClipRRect(
           borderRadius: allradius(widget.borderRadius.r),
-          child: Image.memory(
-            bytes,
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-          ),
+          child: Image.memory(bytes, fit: BoxFit.cover, gaplessPlayback: true),
         ),
       );
     }

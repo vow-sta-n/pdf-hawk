@@ -15,7 +15,8 @@ import 'package:fluttertoast/fluttertoast.dart';
 import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
+import 'package:pdfhawk/logic/services/scan_images.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:pdfhawk/data/models/album_category_model.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/interface/globals/bubble_button.dart';
@@ -37,10 +38,10 @@ class ImageToPdfPage extends StatefulWidget {
 
 class _ImageToPdfPageState extends State<ImageToPdfPage> {
   final ScrollController _scrollController = ScrollController();
-  final List<String> _orderedImagePaths = [];
-  final Map<String, String> _assetIdToPath = {};
-  final List<AssetEntity> _selectedAssets = [];
-  final Set<String> _selectedCustomPaths = {};
+  // Asset IDs and custom paths keep their identity when a working copy changes.
+  final _selection = <({String id, AssetEntity? asset})>[];
+  final _assetIdToPath = <String, String>{};
+  bool _resolving = false;
   static const int _gridCrossAxisCount = 5;
   List<AlbumCategory> _categories = [];
   bool _hasGalleryPermission = true;
@@ -51,8 +52,9 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
     super.initState();
     if (widget.initialImagePaths != null &&
         widget.initialImagePaths!.isNotEmpty) {
-      _orderedImagePaths.addAll(widget.initialImagePaths!);
-      _selectedCustomPaths.addAll(widget.initialImagePaths!);
+      for (final path in widget.initialImagePaths!.toSet()) {
+        _selection.add((id: path, asset: null));
+      }
     }
 
     _initGalleryCategories();
@@ -61,7 +63,14 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
   Future<void> _initGalleryCategories() async {
     setState(() => _isLoadingGallery = true);
     try {
-      final PermissionState ps = await PhotoManager.requestPermissionExtend();
+      final PermissionState ps = await PhotoManager.requestPermissionExtend(
+        requestOption: const PermissionRequestOption(
+          androidPermission: AndroidPermission(
+            type: RequestType.image,
+            mediaLocation: false,
+          ),
+        ),
+      );
       if (!ps.isAuth && !ps.hasAccess) {
         if (mounted) {
           setState(() {
@@ -173,9 +182,12 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
       }
 
       // Add custom picked photos category if initial paths were provided
-      if (_orderedImagePaths.isNotEmpty) {
+      if (_selection.isNotEmpty) {
         final Map<String, List<String>> initialFolderMap = {};
-        for (final path in _orderedImagePaths) {
+        for (final path
+            in _selection
+                .where((entry) => entry.asset == null)
+                .map((entry) => entry.id)) {
           final parentDirName = p.basename(File(path).parent.path).trim();
           final folderName =
               parentDirName.isNotEmpty &&
@@ -285,30 +297,12 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
         allowMultiple: true,
       );
       if (result != null && result.paths.isNotEmpty) {
-        final appDir = await getApplicationDocumentsDirectory();
-        final scansDir = Directory("${appDir.path}/scans");
-        if (!scansDir.existsSync()) {
-          scansDir.createSync(recursive: true);
-        }
-
-        final List<String> addedPaths = [];
-        for (int i = 0; i < result.paths.length; i++) {
-          final path = result.paths[i];
-          if (path != null) {
-            final srcFile = File(path);
-            if (srcFile.existsSync()) {
-              final targetPath =
-                  "${scansDir.path}/img_${DateTime.now().millisecondsSinceEpoch}_$i.jpg";
-              final saved = await srcFile.copy(targetPath);
-              addedPaths.add(saved.path);
-            }
-          }
-        }
-
+        final addedPaths = await ScanImages.importPaths(result.paths);
         if (mounted && addedPaths.isNotEmpty) {
           setState(() {
-            _orderedImagePaths.addAll(addedPaths);
-            _selectedCustomPaths.addAll(addedPaths);
+            _selection.addAll(
+              addedPaths.map((path) => (id: path, asset: null)),
+            );
 
             // Group added paths by their parent folder name
             final Map<String, List<String>> folderMap = {};
@@ -361,83 +355,77 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
     }
   }
 
+  int _getAssetSelectionIndex(AssetEntity asset) => _selection.indexWhere(
+    (page) => page.asset != null && page.id == asset.id,
+  );
+  int _getCustomPathSelectionIndex(String path) =>
+      _selection.indexWhere((page) => page.asset == null && page.id == path);
+
   void _toggleAssetSelection(AssetEntity asset) {
     setState(() {
-      final idx = _selectedAssets.indexWhere((a) => a.id == asset.id);
-      if (idx != -1) {
-        _selectedAssets.removeAt(idx);
-        final path = _assetIdToPath[asset.id];
-        if (path != null) {
-          _orderedImagePaths.remove(path);
-        }
+      final index = _getAssetSelectionIndex(asset);
+      if (index < 0) {
+        _selection.add((id: asset.id, asset: asset));
       } else {
-        _selectedAssets.add(asset);
+        _selection.removeAt(index);
       }
     });
   }
 
   void _toggleCustomPathSelection(String path) {
     setState(() {
-      if (_selectedCustomPaths.contains(path)) {
-        _selectedCustomPaths.remove(path);
-        _orderedImagePaths.remove(path);
+      final index = _getCustomPathSelectionIndex(path);
+      if (index < 0) {
+        _selection.add((id: path, asset: null));
       } else {
-        _selectedCustomPaths.add(path);
-        if (!_orderedImagePaths.contains(path)) {
-          _orderedImagePaths.add(path);
-        }
+        _selection.removeAt(index);
       }
     });
   }
 
-  int _getAssetSelectionIndex(AssetEntity asset) {
-    return _selectedAssets.indexWhere((a) => a.id == asset.id);
-  }
-
-  int _getCustomPathSelectionIndex(String path) {
-    // Selection order index includes both assets and custom paths
-    return _orderedImagePaths.indexOf(path);
-  }
-
-  Future<List<String>> _ensureAllSelectedPaths() async {
-    final appDir = await getApplicationDocumentsDirectory();
-    final scansDir = Directory("${appDir.path}/scans");
-    if (!scansDir.existsSync()) {
-      scansDir.createSync(recursive: true);
-    }
-
-    final List<String> resolvedPaths = [];
-
-    // Cache selected assets to file paths
-    for (int i = 0; i < _selectedAssets.length; i++) {
-      final asset = _selectedAssets[i];
-      if (!_assetIdToPath.containsKey(asset.id)) {
-        final File? file = await asset.file ?? await asset.originFile;
-        if (file != null && file.existsSync()) {
-          final targetPath =
-              "${scansDir.path}/img_${DateTime.now().millisecondsSinceEpoch}_$i.jpg";
-          final savedFile = await file.copy(targetPath);
-          _assetIdToPath[asset.id] = savedFile.path;
+  Future<List<String>?> _ensureAllSelectedPaths() async {
+    if (_resolving) return null;
+    _resolving = true;
+    final pages = List.of(_selection);
+    try {
+      final paths = <String>[];
+      for (final (index, page) in pages.indexed) {
+        try {
+          final asset = page.asset;
+          String? path = asset == null ? page.id : _assetIdToPath[asset.id];
+          if (asset != null && path == null) {
+            final files = await ScanImages.importBatch([
+              () async => await asset.file ?? await asset.originFile,
+            ]);
+            path = files.single;
+            _assetIdToPath[asset.id] = path;
+          }
+          if (path == null ||
+              !await File(path).exists() ||
+              await File(path).length() == 0) {
+            throw const FormatException();
+          }
+          paths.add(path);
+        } catch (_) {
+          if (mounted) {
+            Fluttertoast.showToast(
+              msg:
+                  'Image ${index + 1} is unavailable. Retry or remove it before exporting.',
+            );
+          }
+          return null;
         }
       }
-
-      final path = _assetIdToPath[asset.id];
-      if (path != null) {
-        resolvedPaths.add(path);
-        if (!_orderedImagePaths.contains(path)) {
-          _orderedImagePaths.add(path);
+      if (!listEquals(pages, _selection)) {
+        if (mounted) {
+          Fluttertoast.showToast(msg: 'Selection changed. Try again.');
         }
+        return null;
       }
+      return paths;
+    } finally {
+      _resolving = false;
     }
-
-    // Include selected custom paths
-    for (final pth in _selectedCustomPaths) {
-      if (!resolvedPaths.contains(pth)) {
-        resolvedPaths.add(pth);
-      }
-    }
-
-    return resolvedPaths;
   }
 
   void _openPhotoViewFullscreen(AssetEntity asset, List<AssetEntity> list) {
@@ -451,7 +439,10 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
       );
     }).toList();
 
-    final selectedIds = _selectedAssets.map((a) => a.id).toList();
+    final selectedIds = [
+      for (final page in _selection)
+        if (page.asset != null) page.id,
+    ];
 
     Navigator.push(
       context,
@@ -469,12 +460,6 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
           onImageEdited: (id, updatedPath) {
             setState(() {
               _assetIdToPath[id] = updatedPath;
-              final ordIdx = _orderedImagePaths.indexOf(
-                _assetIdToPath[id] ?? "",
-              );
-              if (ordIdx != -1) {
-                _orderedImagePaths[ordIdx] = updatedPath;
-              }
             });
           },
         ),
@@ -484,6 +469,7 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
 
   Future<void> _openPreviewScreen() async {
     final paths = await _ensureAllSelectedPaths();
+    if (paths == null) return;
     if (paths.isEmpty) {
       Fluttertoast.showToast(
         msg: "Please select at least one photo to preview",
@@ -493,48 +479,27 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
 
     if (!mounted) return;
 
+    final entries = Map.fromIterables(paths, _selection);
     final updatedPaths = await Navigator.push<List<String>>(
       context,
       MaterialPageRoute(
-        builder: (context) => ImageToPdfPreviewPage(
-          orderedImagePaths: List.from(paths),
-          onSavePdf: (newPaths) {
-            _exportToPdf(customPaths: newPaths);
-          },
-        ),
+        builder: (context) =>
+            ImageToPdfPreviewPage(orderedImagePaths: List.from(paths)),
       ),
     );
 
     if (updatedPaths != null && mounted) {
       setState(() {
-        _orderedImagePaths.clear();
-        _orderedImagePaths.addAll(updatedPaths);
-
-        // Synchronize selected assets to match updated paths
-        final List<AssetEntity> reorderedAssets = [];
-        for (final pth in updatedPaths) {
-          final assetId = _assetIdToPath.entries
-              .where((e) => e.value == pth)
-              .map((e) => e.key)
-              .firstOrNull;
-          if (assetId != null) {
-            final asset = _selectedAssets
-                .where((a) => a.id == assetId)
-                .firstOrNull;
-            if (asset != null) {
-              reorderedAssets.add(asset);
-            }
-          }
-        }
-        _selectedAssets.clear();
-        _selectedAssets.addAll(reorderedAssets);
+        _selection
+          ..clear()
+          ..addAll(updatedPaths.map((path) => entries[path]!));
       });
     }
   }
 
-  Future<void> _exportToPdf({List<String>? customPaths}) async {
-    final pathsToExport = customPaths ?? await _ensureAllSelectedPaths();
-
+  Future<void> _exportToPdf() async {
+    final pathsToExport = await _ensureAllSelectedPaths();
+    if (pathsToExport == null) return;
     if (pathsToExport.isEmpty) {
       Fluttertoast.showToast(msg: "Please select at least one image");
       return;
@@ -553,7 +518,7 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final totalSelected = _selectedAssets.length + _selectedCustomPaths.length;
+    final totalSelected = _selection.length;
 
     return Scaffold(
       backgroundColor: isDark ? Colors.black : Colors.grey.shade100,
@@ -652,7 +617,7 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
       );
     }
 
-    final totalSelected = _selectedAssets.length + _selectedCustomPaths.length;
+    final totalSelected = _selection.length;
 
     return CustomScrollView(
       controller: _scrollController,
@@ -685,11 +650,11 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
     int selectedInCat = 0;
     if (category.customFilePaths.isNotEmpty) {
       selectedInCat = category.customFilePaths
-          .where((p) => _selectedCustomPaths.contains(p))
+          .where((p) => _getCustomPathSelectionIndex(p) >= 0)
           .length;
     } else {
       selectedInCat = category.assets
-          .where((a) => _selectedAssets.any((sel) => sel.id == a.id))
+          .where((a) => _getAssetSelectionIndex(a) >= 0)
           .length;
     }
 
@@ -814,9 +779,7 @@ class _ImageToPdfPageState extends State<ImageToPdfPage> {
           final selIndex = isCustom
               ? _getCustomPathSelectionIndex(artifact)
               : _getAssetSelectionIndex(artifact);
-          final isSelected = isCustom
-              ? _selectedCustomPaths.contains(artifact)
-              : (selIndex != -1);
+          final isSelected = selIndex >= 0;
 
           // Auto-fetch more if near end
           if (index >= category.assets.length - 10 && category.hasMore) {

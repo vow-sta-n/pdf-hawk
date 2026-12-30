@@ -6,7 +6,6 @@
  * You may obtain a copy of the License at https://polyformproject.org/licenses/noncommercial/1.0.0
  */
 
-import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -28,11 +27,7 @@ class QuickAccessView extends StatefulWidget {
   final bool? isDark;
   final ThemeData? theme;
 
-  const QuickAccessView({
-    super.key,
-    this.isDark,
-    this.theme,
-  });
+  const QuickAccessView({super.key, this.isDark, this.theme});
 
   @override
   State<QuickAccessView> createState() => _QuickAccessViewState();
@@ -100,6 +95,11 @@ class _QuickAccessViewState extends State<QuickAccessView> {
       setState(() {
         _folders = loaded;
       });
+      for (final folder in loaded) {
+        final count = await FolderStorageService.getFolderFileCount(folder);
+        if (!mounted || !identical(_folders, loaded)) return;
+        setState(() => folder.cachedFileCount = count);
+      }
     }
   }
 
@@ -111,10 +111,6 @@ class _QuickAccessViewState extends State<QuickAccessView> {
 
   Future<void> _pickAndAddFolder() async {
     try {
-      if (Platform.isAndroid) {
-        await FolderStorageService.ensureStoragePermission();
-      }
-
       final selectedPath = await FilePicker.platform.getDirectoryPath();
       if (selectedPath == null || selectedPath.isEmpty) return;
 
@@ -191,7 +187,7 @@ class _QuickAccessViewState extends State<QuickAccessView> {
       builder: (ctx) {
         final theme = Theme.of(ctx);
         final isDark = theme.brightness == Brightness.dark;
-        final fileCount = folder.getFileCountSync();
+        final fileCount = folder.cachedFileCount ?? 0;
 
         return AlertDialog(
           backgroundColor: isDark ? Colors.grey.shade900 : Colors.white,
@@ -333,7 +329,7 @@ class _QuickAccessViewState extends State<QuickAccessView> {
     bool isDark,
     ThemeData theme,
   ) {
-    final fileCount = FolderStorageService.getFolderFileCount(folder);
+    final fileCount = folder.cachedFileCount ?? 0;
     Offset tapPosition = Offset.zero;
 
     return GestureDetector(

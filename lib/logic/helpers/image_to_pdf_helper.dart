@@ -8,7 +8,7 @@
 
 import 'dart:io';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
+import 'dart:isolate';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:fluttertoast/fluttertoast.dart';
@@ -25,55 +25,28 @@ import 'package:pdfhawk/logic/services/storage_service.dart';
 
 /// Universal helper class for compiling, previewing, and exporting images to PDF.
 class ImageToPdfHelper {
-  /// Decodes image dimensions from raw bytes.
-  static Future<ui.Size?> _getImageDimensions(Uint8List bytes) async {
-    try {
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final size = ui.Size(
-        frame.image.width.toDouble(),
-        frame.image.height.toDouble(),
-      );
-      frame.image.dispose();
-      return size;
-    } catch (e) {
-      debugPrint("ImageToPdfHelper._getImageDimensions error: $e");
-      return null;
-    }
-  }
-
-  /// Low-level: Compiles a list of image file paths into raw PDF bytes.
-  /// Bakes EXIF orientation and fits each page exactly to the image's dimensions.
+  /// Read dimensions from the encoded image header. Only rotated images
+  /// need a full decode before embedding in the PDF.
   static Future<Uint8List> compileImagesToPdfBytes(
     List<String> imagePaths, {
     int quality = 92,
-  }) async {
+  }) => Isolate.run(() async {
     final pdf = pw.Document();
 
     for (final path in imagePaths) {
       final file = File(path);
-      if (!file.existsSync()) continue;
-
       final bytes = await file.readAsBytes();
-      Uint8List imageBytes = bytes;
-      ui.Size? size = await _getImageDimensions(bytes);
-
-      // Ensure orientation is baked so PDF canvas and image dimensions match 1:1
-      final decoded = img.decodeImage(bytes);
-      if (decoded != null) {
-        if (decoded.exif.imageIfd.hasOrientation &&
-            decoded.exif.imageIfd.orientation != 1) {
-          final baked = img.bakeOrientation(decoded);
-          imageBytes = Uint8List.fromList(img.encodeJpg(baked, quality: quality));
-          size = ui.Size(baked.width.toDouble(), baked.height.toDouble());
-        } else {
-          size = ui.Size(decoded.width.toDouble(), decoded.height.toDouble());
+      var image = pw.MemoryImage(bytes);
+      if (image.orientation != pdf_types.PdfImageOrientation.topLeft) {
+        final decoded = img.decodeImage(bytes);
+        if (decoded != null) {
+          image = pw.MemoryImage(
+            img.encodeJpg(img.bakeOrientation(decoded), quality: quality),
+          );
         }
       }
-
-      final image = pw.MemoryImage(imageBytes);
-      final double width = size?.width ?? pdf_types.PdfPageFormat.a4.width;
-      final double height = size?.height ?? pdf_types.PdfPageFormat.a4.height;
+      final width = image.width!.toDouble();
+      final height = image.height!.toDouble();
 
       pdf.addPage(
         pw.Page(
@@ -102,7 +75,7 @@ class ImageToPdfHelper {
     }
 
     return await pdf.save();
-  }
+  });
 
   /// Compiles images into a temporary PDF file (useful for realtime preview or sharing).
   static Future<File> compileImagesToTempPdf(
@@ -115,7 +88,10 @@ class ImageToPdfHelper {
         customTempPath ??
         "${tempDir.path}/preview_${DateTime.now().millisecondsSinceEpoch}.pdf";
     final file = File(outPath);
-    final pdfBytes = await compileImagesToPdfBytes(imagePaths, quality: quality);
+    final pdfBytes = await compileImagesToPdfBytes(
+      imagePaths,
+      quality: quality,
+    );
     await file.writeAsBytes(pdfBytes, flush: true);
     return file;
   }

@@ -444,10 +444,16 @@ class PdfReorderableGrid extends StatelessWidget {
     File? fallbackPdfFile,
     required void Function(String newPath) onSaved,
   }) async {
-    String? imgPath = page.newImageFilePath ?? page.cachedImagePath;
+    String? imgPath = page.newImageFilePath;
+    if (imgPath == null &&
+        page.cachedImagePath != null &&
+        await File(page.cachedImagePath!).exists()) {
+      imgPath = page.cachedImagePath;
+    }
     if (imgPath == null && page.originalPageIndex != null) {
       final sourceFile = page.sourcePdfFile ?? fallbackPdfFile;
       if (sourceFile != null) {
+        await PdfHelper.resolvePageSize(page, fallbackPdfFile: sourceFile);
         final bytes = await PdfPageImageRenderer.renderPageBytes(
           pdfPath: sourceFile.path,
           pageNumber: page.originalPageIndex!,
@@ -469,8 +475,12 @@ class PdfReorderableGrid extends StatelessWidget {
       await Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (context) =>
-              ImagesEditorPage(imagePath: imgPath!, onSave: onSaved),
+          builder: (context) => ImagesEditorPage(
+            imagePath: imgPath!,
+            onSave: (updated) {
+              if (updated != imgPath) onSaved(updated);
+            },
+          ),
         ),
       );
     }

@@ -71,7 +71,9 @@ class StorageService {
   }
 
   /// Resolves the effective directory for saving modified/exported PDFs
-  static Future<Directory> getEffectivePdfSaveDirectory() async {
+  static Future<Directory> getEffectivePdfSaveDirectory({
+    bool ensureExists = true,
+  }) async {
     final customPath = await getCustomPdfSaveDirectory();
     if (customPath != null && customPath.isNotEmpty) {
       final customDir = Directory(customPath);
@@ -81,10 +83,12 @@ class StorageService {
         }
         return customDir;
       } catch (e) {
-        debugPrint("Custom PDF directory unavailable ($e), falling back to default");
+        debugPrint(
+          "Custom PDF directory unavailable ($e), falling back to default",
+        );
       }
     }
-    return await getPDFHawkDirectory();
+    return await getPDFHawkDirectory(ensureExists: ensureExists);
   }
 
   /// Resolves the effective directory for saving created/auto-saved .hawk documents
@@ -98,7 +102,9 @@ class StorageService {
         }
         return customDir;
       } catch (e) {
-        debugPrint("Custom Hawk directory unavailable ($e), falling back to default");
+        debugPrint(
+          "Custom Hawk directory unavailable ($e), falling back to default",
+        );
       }
     }
     return await getPDFHawkDirectory(subFolder: 'HawkDocuments');
@@ -111,7 +117,10 @@ class StorageService {
   ///   with automatic fallback to app-specific external storage (`/Android/data/.../files/PDFHawk`)
   /// - iOS: Application Documents folder (`.../Documents/PDFHawk`)
   /// - Desktop: Downloads directory (`.../Downloads/PDFHawk`)
-  static Future<Directory> getPDFHawkDirectory({String? subFolder}) async {
+  static Future<Directory> getPDFHawkDirectory({
+    String? subFolder,
+    bool ensureExists = true,
+  }) async {
     Directory targetDir;
 
     if (Platform.isAndroid) {
@@ -138,9 +147,13 @@ class StorageService {
       final appDocs = await getApplicationDocumentsDirectory();
       targetDir = Directory(p.join(appDocs.path, appFolderName));
     } else {
-      final baseDir =
-          await getDownloadsDirectory() ??
-          await getApplicationDocumentsDirectory();
+      Directory? downloads;
+      try {
+        downloads = await getDownloadsDirectory();
+      } on UnsupportedError {
+        // Some platform implementations have no downloads directory.
+      }
+      final baseDir = downloads ?? await getApplicationDocumentsDirectory();
       targetDir = Directory(p.join(baseDir.path, appFolderName));
     }
 
@@ -148,7 +161,7 @@ class StorageService {
       targetDir = Directory(p.join(targetDir.path, subFolder));
     }
 
-    if (!await targetDir.exists()) {
+    if (ensureExists && !await targetDir.exists()) {
       await targetDir.create(recursive: true);
     }
     return targetDir;
@@ -175,14 +188,63 @@ class StorageService {
       dir = await getPDFHawkDirectory(subFolder: subFolder);
     }
 
+    return _writeUnique(dir, fileName, (file) async {
+      await file.writeAsBytes(bytes, flush: true);
+    });
+  }
+
+  static Future<File> importFile(
+    File source,
+    Directory dir,
+    String name,
+  ) async {
+    final expected = await source.length();
+    return _writeUnique(dir, name, (file) async {
+      final sink = file.openWrite();
+      try {
+        await sink.addStream(source.openRead());
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+      if (await file.length() != expected) {
+        throw const FileSystemException('Incomplete file copy');
+      }
+    });
+  }
+
+  static Future<File> _writeUnique(
+    Directory dir,
+    String fileName,
+    Future<void> Function(File) write,
+  ) async {
     final sanitizedName = fileName
         .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
         .trim();
-    final filePath = p.join(dir.path, sanitizedName);
-    final file = File(filePath);
-
-    await file.writeAsBytes(bytes, flush: true);
-    return file;
+    if (sanitizedName.isEmpty ||
+        sanitizedName == '.' ||
+        sanitizedName == '..') {
+      throw const FormatException('Choose a file name');
+    }
+    final stem = p.basenameWithoutExtension(sanitizedName);
+    final extension = p.extension(sanitizedName);
+    for (var index = 0; ; index++) {
+      final name = index == 0 ? sanitizedName : '$stem ($index)$extension';
+      final file = File(p.join(dir.path, name));
+      // An existence check alone can race another simultaneous export.
+      try {
+        await file.create(exclusive: true);
+      } on PathExistsException {
+        continue;
+      }
+      try {
+        await write(file);
+        return file;
+      } catch (_) {
+        await file.delete();
+        rethrow;
+      }
+    }
   }
 
   /// Lists all exported files with a specific extension from the PDFHawk directory or custom PDF save directory.

@@ -7,7 +7,7 @@
  */
 
 import 'dart:async';
-import 'dart:collection';
+import 'package:pdfhawk/logic/services/page_cache.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
@@ -45,13 +45,21 @@ class _RenderTask {
 /// High-performance on-demand PDF page rendering engine with prioritized LIFO queue,
 /// out-of-view cancellation, and expanded LRU memory caching.
 class PdfPageImageRenderer {
-  // LRU cache for rendered page bitmaps: up to 180 entries in RAM (~10-15MB at thumbnail scale)
-  static const int _maxCacheEntries = 180;
-  static final LinkedHashMap<String, Uint8List> _lruCache =
-      LinkedHashMap<String, Uint8List>();
+  static final _lruCache = PageCache(
+    byteLimit: 24 * 1024 * 1024,
+    entryLimit: 180,
+  );
+  static final _openDocuments = <String, pdfx.PdfDocument>{};
+  static Future<void> _nativeIdle = Future.value();
+  static int _generation = 0;
 
-  // Cached open PdfDocument handles to avoid reopening files repeatedly
-  static final Map<String, pdfx.PdfDocument> _openDocuments = {};
+  // Android PdfRenderer permits a single active page per document. Serialize
+  // metadata, rendering and close so eviction cannot race a native operation.
+  static Future<T> _serial<T>(Future<T> Function() action) {
+    final result = _nativeIdle.then((_) => action());
+    _nativeIdle = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
 
   // Pending prioritized render tasks (LIFO priority for on-screen visible items)
   static final List<_RenderTask> _pendingQueue = [];
@@ -60,34 +68,47 @@ class PdfPageImageRenderer {
   static String _getCacheKey(String path, int page, double scale) =>
       "${path}_${page}_${scale.toStringAsFixed(2)}";
 
-  /// Gets an existing open PdfDocument or opens a new one
-  static Future<pdfx.PdfDocument> getOrOpenDocument(String filePath) async {
-    if (_openDocuments.containsKey(filePath)) {
-      return _openDocuments[filePath]!;
+  static Future<T> withDocument<T>(
+    String path,
+    Future<T> Function(pdfx.PdfDocument) action,
+  ) => _serial(() async {
+    var doc = _openDocuments.remove(path);
+    if (doc == null) {
+      if (_openDocuments.length >= 3) {
+        await _openDocuments.remove(_openDocuments.keys.first)!.close();
+      }
+      doc = await pdfx.PdfDocument.openFile(path);
     }
-    final doc = await pdfx.PdfDocument.openFile(filePath);
-    _openDocuments[filePath] = doc;
-    return doc;
+    _openDocuments[path] = doc;
+    return action(doc);
+  });
+
+  static Future<void> closeDocument(String filePath) {
+    _pendingQueue.removeWhere((task) {
+      if (task.pdfPath != filePath) return false;
+      task.completer.complete(null);
+      return true;
+    });
+    return _serial(() async {
+      await _openDocuments.remove(filePath)?.close();
+    });
   }
 
-  /// Closes and cleans up cached document handles
-  static Future<void> closeDocument(String filePath) async {
-    if (_openDocuments.containsKey(filePath)) {
-      final doc = _openDocuments.remove(filePath);
-      await doc?.close();
-    }
-  }
+  static void trimMemory() => _lruCache.clear();
 
-  /// Clears in-memory page texture cache
   static void clearMemoryCache() {
+    _generation++;
     _lruCache.clear();
+    for (final task in _pendingQueue) {
+      task.completer.complete(null);
+    }
     _pendingQueue.clear();
   }
 
   /// Checks if a page is already cached in memory
   static bool hasCachedImage(String pdfPath, int pageNumber, double scale) {
     final key = _getCacheKey(pdfPath, pageNumber, scale);
-    return _lruCache.containsKey(key);
+    return _lruCache.contains(key);
   }
 
   /// Returns cached bytes immediately if available
@@ -97,12 +118,7 @@ class PdfPageImageRenderer {
     double scale,
   ) {
     final key = _getCacheKey(pdfPath, pageNumber, scale);
-    if (_lruCache.containsKey(key)) {
-      final bytes = _lruCache.remove(key)!;
-      _lruCache[key] = bytes;
-      return bytes;
-    }
-    return null;
+    return _lruCache[key];
   }
 
   /// Renders a single PDF page to Uint8List bytes on demand with prioritized queue and cancellation
@@ -114,12 +130,8 @@ class PdfPageImageRenderer {
   }) {
     final key = _getCacheKey(pdfPath, pageNumber, scale);
 
-    // Instant Cache Hit
-    if (_lruCache.containsKey(key)) {
-      final bytes = _lruCache.remove(key)!;
-      _lruCache[key] = bytes; // Move to most recently used
-      return Future.value(bytes);
-    }
+    final hit = _lruCache[key];
+    if (hit != null) return Future.value(hit);
 
     if (cancelToken?.isCancelled ?? false) {
       return Future.value(null);
@@ -142,90 +154,55 @@ class PdfPageImageRenderer {
     return completer.future;
   }
 
-  static void _processQueue() async {
+  static Future<void> _processQueue() async {
     if (_isProcessingQueue) return;
     _isProcessingQueue = true;
-
-    while (_pendingQueue.isNotEmpty) {
-      // Pick the most recently added task (LIFO: prioritizes current visible viewport items)
-      final task = _pendingQueue.removeLast();
-
-      if (task.isCancelled) {
-        if (!task.completer.isCompleted) {
-          task.completer.complete(null);
-        }
-        continue;
-      }
-
-      // Check cache in case an earlier task already rendered this page
-      if (_lruCache.containsKey(task.key)) {
-        final cached = _lruCache.remove(task.key)!;
-        _lruCache[task.key] = cached;
-        if (!task.completer.isCompleted) {
-          task.completer.complete(cached);
-        }
-        continue;
-      }
-
-      try {
-        final doc = await getOrOpenDocument(task.pdfPath);
-        if (task.isCancelled) {
-          if (!task.completer.isCompleted) {
-            task.completer.complete(null);
-          }
-          continue;
-        }
-
-        if (task.pageNumber < 1 || task.pageNumber > doc.pagesCount) {
-          if (!task.completer.isCompleted) {
-            task.completer.complete(null);
-          }
-          continue;
-        }
-
-        final page = await doc.getPage(task.pageNumber);
-        if (task.isCancelled) {
-          await page.close();
-          if (!task.completer.isCompleted) {
-            task.completer.complete(null);
-          }
-          continue;
-        }
-
-        final rendered = await page.render(
-          width: page.width * task.scale,
-          height: page.height * task.scale,
-          format: pdfx.PdfPageImageFormat.jpeg,
-          quality: 85,
-          backgroundColor: '#FFFFFF',
-        );
-        await page.close();
-
-        if (rendered != null) {
-          // Enforce LRU capacity
-          if (_lruCache.length >= _maxCacheEntries) {
-            _lruCache.remove(_lruCache.keys.first);
-          }
-          _lruCache[task.key] = rendered.bytes;
-          if (!task.completer.isCompleted) {
-            task.completer.complete(rendered.bytes);
-          }
-        } else {
-          if (!task.completer.isCompleted) {
-            task.completer.complete(null);
-          }
-        }
-      } catch (e) {
-        debugPrint(
-          "Error rendering PDF page (${task.pdfPath}:${task.pageNumber}): $e",
-        );
-        if (!task.completer.isCompleted) {
-          task.completer.complete(null);
+    try {
+      while (_pendingQueue.isNotEmpty) {
+        final task = _pendingQueue.removeLast();
+        final generation = _generation;
+        bool discarded() => task.isCancelled || generation != _generation;
+        Uint8List? bytes;
+        try {
+          if (discarded()) continue;
+          bytes = _lruCache[task.key];
+          if (bytes != null) continue;
+          bytes = await withDocument<Uint8List?>(task.pdfPath, (doc) async {
+            if (discarded() ||
+                task.pageNumber < 1 ||
+                task.pageNumber > doc.pagesCount) {
+              return null;
+            }
+            final page = await doc.getPage(task.pageNumber);
+            try {
+              if (discarded()) return null;
+              final scale = PageCache.scale(
+                page.width,
+                page.height,
+                task.scale,
+              );
+              final rendered = await page.render(
+                width: page.width * scale,
+                height: page.height * scale,
+                format: pdfx.PdfPageImageFormat.jpeg,
+                quality: 85,
+                backgroundColor: '#FFFFFF',
+              );
+              return rendered?.bytes;
+            } finally {
+              await page.close();
+            }
+          });
+          if (bytes != null && !discarded()) _lruCache[task.key] = bytes;
+        } catch (e) {
+          debugPrint('Error rendering page ${task.pageNumber}: $e');
+        } finally {
+          task.completer.complete(discarded() ? null : bytes);
         }
       }
+    } finally {
+      _isProcessingQueue = false;
     }
-
-    _isProcessingQueue = false;
   }
 }
 

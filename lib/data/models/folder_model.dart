@@ -7,7 +7,6 @@
  */
 
 import 'dart:io';
-import 'package:path/path.dart' as p;
 
 class FolderModel {
   final String id;
@@ -34,13 +33,16 @@ class FolderModel {
     'path': path,
     'isDefault': isDefault,
     'colorValue': colorValue,
-    'createdTimestamp': createdTimestamp ?? DateTime.now().millisecondsSinceEpoch,
+    'createdTimestamp':
+        createdTimestamp ?? DateTime.now().millisecondsSinceEpoch,
     'cachedFileCount': cachedFileCount,
   };
 
   factory FolderModel.fromJson(Map<String, dynamic> json) {
     return FolderModel(
-      id: json['id'] as String? ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      id:
+          json['id'] as String? ??
+          DateTime.now().millisecondsSinceEpoch.toString(),
       name: json['name'] as String? ?? 'Folder',
       path: json['path'] as String? ?? '',
       isDefault: json['isDefault'] as bool? ?? false,
@@ -76,30 +78,5 @@ class FolderModel {
     } catch (_) {
       return false;
     }
-  }
-
-  /// Get the number of non-hidden files in this folder synchronously
-  int getFileCountSync() {
-    try {
-      final targetPath = normalizedPath;
-      var dir = Directory(targetPath);
-      if (!dir.existsSync()) {
-        dir = Directory(path);
-      }
-      if (dir.existsSync()) {
-        final list = dir.listSync(followLinks: false, recursive: false);
-        final count = list.where((entity) {
-          if (entity is! File) return false;
-          final base = p.basename(entity.path);
-          if (base.startsWith('.')) return false;
-          final ext = p.extension(entity.path).toLowerCase().replaceAll('.', '');
-          return !const {
-            'hive', 'lock', 'db', 'sqlite', 'sqlite3', 'tmp', 'temp', 'dat', 'bak', 'bin'
-          }.contains(ext);
-        }).length;
-        if (count > 0) return count;
-      }
-    } catch (_) {}
-    return cachedFileCount ?? 0;
   }
 }

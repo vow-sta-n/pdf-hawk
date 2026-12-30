@@ -69,10 +69,7 @@ class _EditToolsBottomSheetState extends State<EditToolsBottomSheet> {
     );
 
     if (result != null && result.paths.isNotEmpty) {
-      final pdfFiles = result.paths
-          .whereType<String>()
-          .map((p) => File(p))
-          .toList();
+      final pdfFiles = selectedMergeFiles(result);
 
       if (pdfFiles.isNotEmpty && mounted) {
         Navigator.push(
@@ -272,13 +269,20 @@ class _EditToolsBottomSheetState extends State<EditToolsBottomSheet> {
         ),
       );
 
-      final originalSize = await file.length();
-      final compressedFile = await PdfHelper.compressPdfOrImageFile(
-        inputFile: file,
-      );
+      final int originalSize;
+      final File? resultFile;
+      try {
+        originalSize = await file.length();
+        resultFile = await PdfHelper.compressPdfOrImageFile(inputFile: file);
+      } catch (error) {
+        if (mounted) plainToast(msg: 'Could not compress file. $error');
+        return;
+      } finally {
+        if (mounted) Navigator.pop(context);
+      }
+      if (!mounted) return;
 
-      if (mounted) Navigator.pop(context);
-
+      final compressedFile = resultFile;
       if (compressedFile != null && compressedFile.existsSync()) {
         final newSize = await compressedFile.length();
         final savedBytes = originalSize > newSize ? originalSize - newSize : 0;
@@ -374,7 +378,9 @@ class _EditToolsBottomSheetState extends State<EditToolsBottomSheet> {
         }
       } else {
         if (mounted) {
-          plainToast(msg: "Failed to compress file.");
+          plainToast(
+            msg: "Compression did not reduce the size. No copy was created.",
+          );
         }
       }
     }

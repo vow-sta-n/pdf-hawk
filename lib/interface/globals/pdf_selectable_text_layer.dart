@@ -7,6 +7,7 @@
  */
 
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -28,7 +29,7 @@ class PdfSelectableTextLayer extends StatefulWidget {
   final double scaleY;
   final bool isSelectionEnabled;
   final TransformationController? transformationController;
-  final Function(Rect bounds, String text)? onHighlightText;
+  final void Function(List<Rect> lines, bool vertical)? onHighlightText;
   final VoidCallback? onOpenExtractText;
 
   const PdfSelectableTextLayer({
@@ -153,20 +154,26 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
         for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
           final l = lines[lineIdx];
           final lineChars = <PdfTextCharModel>[];
+          final turns = l.quarterTurns;
+          // Estimate advances along the baseline, then rotate the character
+          // boxes back into the same space as the displayed words.
 
           for (int wordIdx = 0; wordIdx < l.words.length; wordIdx++) {
             final w = l.words[wordIdx];
+            final bounds = turnBounds(w.bounds, -turns);
 
             // If there was a previous word on this line, check for whitespace gap
             if (wordIdx > 0) {
-              final prevWord = l.words[wordIdx - 1];
-              final gap = w.bounds.left - prevWord.bounds.right;
-              if (gap > 0.5) {
-                final spaceBounds = Rect.fromLTRB(
-                  prevWord.bounds.right,
-                  prevWord.bounds.top,
-                  w.bounds.left,
-                  prevWord.bounds.bottom,
+              final previous = turnBounds(l.words[wordIdx - 1].bounds, -turns);
+              if (bounds.left - previous.right > 0.5) {
+                final spaceBounds = turnBounds(
+                  Rect.fromLTRB(
+                    previous.right,
+                    previous.top,
+                    bounds.left,
+                    previous.bottom,
+                  ),
+                  turns,
                 );
                 final spaceModel = PdfTextCharModel(
                   char: ' ',
@@ -196,25 +203,25 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
             } else {
               final charWidths = _estimateCharWidths(wordText, l.fontSize);
               final totalEst = charWidths.fold<double>(0.0, (a, b) => a + b);
-              final scale = totalEst > 0 ? w.bounds.width / totalEst : 1.0;
+              final scale = totalEst > 0 ? bounds.width / totalEst : 1.0;
 
-              double curX = w.bounds.left;
+              double curX = bounds.left;
               for (int ci = 0; ci < wordText.length; ci++) {
                 final isLast = ci == wordText.length - 1;
                 final charW = charWidths[ci] * scale;
                 final charBounds = Rect.fromLTWH(
                   curX,
-                  w.bounds.top,
+                  bounds.top,
                   isLast
-                      ? (w.bounds.right - curX).clamp(0.0, double.infinity)
+                      ? (bounds.right - curX).clamp(0.0, double.infinity)
                       : charW,
-                  w.bounds.height,
+                  bounds.height,
                 );
                 curX += charW;
 
                 final charModel = PdfTextCharModel(
                   char: wordText[ci],
-                  bounds: charBounds,
+                  bounds: turnBounds(charBounds, turns),
                   lineIndex: lineIdx,
                   charIndexInLine: lineChars.length,
                   globalIndex: allChars.length,
@@ -278,6 +285,16 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
     return widths;
   }
 
+  Offset _anchor(PdfTextCharModel ch, bool start) {
+    final bounds = ch.bounds;
+    return switch (_textLines![ch.lineIndex].quarterTurns) {
+      1 => start ? bounds.topCenter : bounds.bottomCenter,
+      2 => start ? bounds.centerRight : bounds.centerLeft,
+      3 => start ? bounds.bottomCenter : bounds.topCenter,
+      _ => start ? bounds.centerLeft : bounds.centerRight,
+    };
+  }
+
   int _findClosestCharIndex(Offset pdfPoint, {required bool isStart}) {
     if (_allChars.isEmpty || _textLines == null || _textLines!.isEmpty) {
       return -1;
@@ -307,8 +324,10 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
         hDist = pdfPoint.dx - line.bounds.right;
       }
 
-      // Heavily penalize vertical distance so dragging stays on the active line
-      final score = (vDist * 5.0) + hDist;
+      // Favor the same line when dragging along its baseline.
+      final score = line.quarterTurns.isOdd
+          ? hDist * 5 + vDist
+          : vDist * 5 + hDist;
       if (score < bestScore) {
         bestScore = score;
         bestLineIndex = i;
@@ -320,25 +339,16 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
       return 0;
     }
 
-    if (pdfPoint.dx <= lineChars.first.bounds.left) {
-      return lineChars.first.globalIndex;
-    }
-    if (pdfPoint.dx >= lineChars.last.bounds.right) {
-      return lineChars.last.globalIndex;
-    }
-
     int closestCharGlobal = lineChars.first.globalIndex;
-    double minDistanceX = double.infinity;
-
+    double distance = double.infinity;
     for (final ch in lineChars) {
-      final anchorX = isStart ? ch.bounds.left : ch.bounds.right;
-      final dX = (anchorX - pdfPoint.dx).abs();
-      if (dX < minDistanceX) {
-        minDistanceX = dX;
+      final anchor = _anchor(ch, isStart);
+      final delta = (anchor - pdfPoint).distanceSquared;
+      if (delta < distance) {
+        distance = delta;
         closestCharGlobal = ch.globalIndex;
       }
     }
-
     return closestCharGlobal;
   }
 
@@ -466,8 +476,7 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
     final touchPdf = Offset(localTouch.dx / sx, localTouch.dy / sy);
 
     final startChar = _allChars[_startIndex];
-    final handleAnchorPdf =
-        Offset(startChar.bounds.left, startChar.bounds.center.dy);
+    final handleAnchorPdf = _anchor(startChar, true);
 
     _touchOffsetPdf = touchPdf - handleAnchorPdf;
     _isDraggingHandle = true;
@@ -516,8 +525,7 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
     final touchPdf = Offset(localTouch.dx / sx, localTouch.dy / sy);
 
     final endChar = _allChars[_endIndex];
-    final handleAnchorPdf =
-        Offset(endChar.bounds.right, endChar.bounds.center.dy);
+    final handleAnchorPdf = _anchor(endChar, false);
 
     _touchOffsetPdf = touchPdf - handleAnchorPdf;
     _isDraggingHandle = true;
@@ -564,27 +572,19 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
     clearSelection();
   }
 
+  List<Rect> get _selectedLines {
+    if (!hasSelection) return const [];
+    final from = _startIndex <= _endIndex ? _startIndex : _endIndex;
+    final to = _startIndex <= _endIndex ? _endIndex : _startIndex;
+    return selectedLineBounds(_allChars.getRange(from, to + 1));
+  }
+
   void _highlightSelectedText() {
     if (hasSelection && widget.onHighlightText != null) {
-      final from = _startIndex <= _endIndex ? _startIndex : _endIndex;
-      final to = _startIndex <= _endIndex ? _endIndex : _startIndex;
-
-      double minX = double.infinity;
-      double minY = double.infinity;
-      double maxX = -double.infinity;
-      double maxY = -double.infinity;
-
-      for (int i = from; i <= to && i < _allChars.length; i++) {
-        final b = _allChars[i].bounds;
-        if (b.left < minX) minX = b.left;
-        if (b.top < minY) minY = b.top;
-        if (b.right > maxX) maxX = b.right;
-        if (b.bottom > maxY) maxY = b.bottom;
-      }
-
-      final text = selectedText.trim();
-      final bounds = Rect.fromLTRB(minX, minY, maxX, maxY);
-      widget.onHighlightText!(bounds, text);
+      widget.onHighlightText!(
+        _selectedLines,
+        _textLines![_allChars[_startIndex].lineIndex].quarterTurns.isOdd,
+      );
       HapticFeedback.mediumImpact();
       plainToast(msg: "Text highlighted");
     }
@@ -612,41 +612,7 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
     final sy = widget.scaleY;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    final selectedLineHighlights = <Rect>[];
-    if (hasSelection) {
-      final from = _startIndex <= _endIndex ? _startIndex : _endIndex;
-      final to = _startIndex <= _endIndex ? _endIndex : _startIndex;
-
-      int curLine = -1;
-      double lLeft = double.infinity;
-      double lRight = -double.infinity;
-      double lTop = double.infinity;
-      double lBottom = -double.infinity;
-
-      for (int i = from; i <= to && i < _allChars.length; i++) {
-        final ch = _allChars[i];
-        if (ch.lineIndex != curLine) {
-          if (curLine != -1 && lLeft < lRight) {
-            selectedLineHighlights
-                .add(Rect.fromLTRB(lLeft, lTop, lRight, lBottom));
-          }
-          curLine = ch.lineIndex;
-          lLeft = ch.bounds.left;
-          lRight = ch.bounds.right;
-          lTop = ch.bounds.top;
-          lBottom = ch.bounds.bottom;
-        } else {
-          if (ch.bounds.left < lLeft) lLeft = ch.bounds.left;
-          if (ch.bounds.right > lRight) lRight = ch.bounds.right;
-          if (ch.bounds.top < lTop) lTop = ch.bounds.top;
-          if (ch.bounds.bottom > lBottom) lBottom = ch.bounds.bottom;
-        }
-      }
-      if (curLine != -1 && lLeft < lRight) {
-        selectedLineHighlights
-            .add(Rect.fromLTRB(lLeft, lTop, lRight, lBottom));
-      }
-    }
+    final selectedLineHighlights = _selectedLines;
 
     final firstChar = hasSelection ? _allChars[_startIndex] : null;
     final lastChar = hasSelection ? _allChars[_endIndex] : null;
@@ -716,10 +682,10 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
             ),
 
           // 4. Start Handle (Draggable cursor bar + pin handle)
-          if (firstChar != null) _buildStartHandle(firstChar, sx, sy),
+          if (firstChar != null) _buildHandle(firstChar, sx, sy, start: true),
 
           // 5. End Handle (Draggable cursor bar + pin handle)
-          if (lastChar != null) _buildEndHandle(lastChar, sx, sy),
+          if (lastChar != null) _buildHandle(lastChar, sx, sy, start: false),
 
           // 6. Floating Quick-Action Pill (Copy, Highlight, Select All)
           if (_selectionBoundsInWidgetPx != null && !_isDraggingHandle)
@@ -735,110 +701,50 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
     );
   }
 
-  Widget _buildStartHandle(PdfTextCharModel firstChar, double sx, double sy) {
-    final startX = firstChar.bounds.left * sx;
-    final startY = firstChar.bounds.top * sy;
-    final lineH = (firstChar.bounds.height * sy).clamp(12.0, 42.0);
-
-    const double handleWidth = 44.0;
-    const double handleCenter = 22.0;
-
+  Widget _buildHandle(
+    PdfTextCharModel ch,
+    double sx,
+    double sy, {
+    required bool start,
+  }) {
+    final anchor = _anchor(ch, start);
+    final turns = _textLines![ch.lineIndex].quarterTurns;
+    final thickness = turns.isOdd
+        ? ch.bounds.width * sx
+        : ch.bounds.height * sy;
+    final length = thickness.clamp(12.0, 42.0);
+    // Rotate the cursor and its pin together, keeping the hit target centered
+    // on the same anchor used for drag measurements.
     return Positioned(
-      left: startX - handleCenter,
-      top: startY - 8.h,
+      left: anchor.dx * sx - 22,
+      top: anchor.dy * sy - length / 2 - 10,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onPanStart: _onStartHandlePanStart,
-        onPanUpdate: _onStartHandlePanUpdate,
-        onPanEnd: _onStartHandlePanEnd,
-        child: SizedBox(
-          width: handleWidth,
-          height: lineH + 22.h,
-          child: Stack(
-            alignment: Alignment.topCenter,
-            children: [
-              // Vertical cursor bar at startX
-              Positioned(
-                left: handleCenter - 0.75,
-                top: 4.h,
-                child: Container(
-                  width: 1.5,
-                  height: lineH + 5,
-                  decoration: BoxDecoration(
-                    color: royalblue,
-                    borderRadius: BorderRadius.circular(2.r),
+        onPanStart: start ? _onStartHandlePanStart : _onEndHandlePanStart,
+        onPanUpdate: start ? _onStartHandlePanUpdate : _onEndHandlePanUpdate,
+        onPanEnd: start ? _onStartHandlePanEnd : _onEndHandlePanEnd,
+        child: Transform.rotate(
+          angle: turns * math.pi / 2,
+          child: SizedBox(
+            width: 44,
+            height: length + 20,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Container(width: 1.5, height: length, color: royalblue),
+                Positioned(
+                  left: 18,
+                  top: start ? 2 : length + 10,
+                  child: const DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: royalblue,
+                      shape: BoxShape.circle,
+                    ),
+                    child: SizedBox.square(dimension: 8),
                   ),
                 ),
-              ),
-              // Teardrop / circular pin handle at top
-              Positioned(
-                left: handleCenter - 4.0,
-                top: 0,
-                child: Container(
-                  width: 8,
-                  height: 8,
-                  decoration: const BoxDecoration(
-                    color: royalblue,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildEndHandle(PdfTextCharModel lastChar, double sx, double sy) {
-    final endX = lastChar.bounds.right * sx;
-    final endY = lastChar.bounds.top * sy;
-    final lineH = (lastChar.bounds.height * sy).clamp(12.0, 42.0);
-
-    const double handleWidth = 44.0;
-    const double handleCenter = 22.0;
-
-    return Positioned(
-      left: endX - handleCenter,
-      top: endY,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onPanStart: _onEndHandlePanStart,
-        onPanUpdate: _onEndHandlePanUpdate,
-        onPanEnd: _onEndHandlePanEnd,
-        child: SizedBox(
-          width: handleWidth,
-          height: lineH + 20.h,
-          child: Stack(
-            alignment: Alignment.topCenter,
-            children: [
-              // Vertical cursor bar at endX
-              Positioned(
-                left: handleCenter - 0.75,
-                top: 0,
-                child: Container(
-                  width: 1.5,
-                  height: lineH,
-                  decoration: BoxDecoration(
-                    color: royalblue,
-                    borderRadius: BorderRadius.circular(2.r),
-                  ),
-                ),
-              ),
-              // Teardrop / circular pin handle at bottom
-              Positioned(
-                left: handleCenter - 4.0,
-                top: lineH,
-                child: Container(
-                  width: 8,
-                  height: 8,
-                  decoration: const BoxDecoration(
-                    color: royalblue,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -996,4 +902,17 @@ class PdfSelectableTextLayerState extends State<PdfSelectableTextLayer> {
       ),
     );
   }
+}
+
+/// The preview and the permanent highlight use identical per-line ranges.
+List<Rect> selectedLineBounds(Iterable<PdfTextCharModel> chars) {
+  final lines = <int, Rect>{};
+  for (final ch in chars) {
+    lines.update(
+      ch.lineIndex,
+      (box) => box.expandToInclude(ch.bounds),
+      ifAbsent: () => ch.bounds,
+    );
+  }
+  return lines.values.where((rect) => !rect.isEmpty).toList();
 }

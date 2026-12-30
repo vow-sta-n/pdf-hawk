@@ -64,6 +64,36 @@ class EditorOverlayItem {
     this.backgroundColor,
   }) : id = id ?? UniqueKey().toString();
 
+  /// Keep the entire frame on the visible sheet, even at the drag limits.
+  Rect bounds(Size page, {double scale = 1}) {
+    // A stroke straddles its outline. Include both halves at drag limits.
+    final inset = type == ElementType.shape
+        ? (strokeWidth * scale / 2).clamp(0.0, page.shortestSide / 2)
+        : 0.0;
+    final available = Rect.fromLTWH(
+      0,
+      0,
+      page.width,
+      page.height,
+    ).deflate(inset);
+    final w = (width * page.width).clamp(0.0, available.width);
+    final h = (height * page.height).clamp(0.0, available.height);
+    return Rect.fromLTWH(
+      inset +
+          (position.dx * page.width - w / 2 - inset).clamp(
+            0.0,
+            available.width - w,
+          ),
+      inset +
+          (position.dy * page.height - h / 2 - inset).clamp(
+            0.0,
+            available.height - h,
+          ),
+      w,
+      h,
+    );
+  }
+
   EditorOverlayItem clone({Offset? offset}) {
     return EditorOverlayItem(
       id: UniqueKey().toString(),

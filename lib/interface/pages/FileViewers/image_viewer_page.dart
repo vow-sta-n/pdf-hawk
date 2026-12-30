@@ -16,7 +16,7 @@ import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
+import 'package:pdfhawk/logic/services/scan_images.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:photo_view/photo_view.dart';
@@ -38,11 +38,7 @@ class GalleryPreviewItem {
   final AssetEntity? asset;
   String? filePath;
 
-  GalleryPreviewItem({
-    required this.id,
-    this.asset,
-    this.filePath,
-  });
+  GalleryPreviewItem({required this.id, this.asset, this.filePath});
 
   ImageProvider get imageProvider {
     if (filePath != null && File(filePath!).existsSync()) {
@@ -59,18 +55,14 @@ class GalleryPreviewItem {
       return filePath;
     }
     if (asset != null) {
-      final appDir = await getApplicationDocumentsDirectory();
-      final scansDir = Directory("${appDir.path}/scans");
-      if (!scansDir.existsSync()) {
-        scansDir.createSync(recursive: true);
-      }
-      final File? f = await asset!.file ?? await asset!.originFile;
-      if (f != null && f.existsSync()) {
-        final targetPath =
-            "${scansDir.path}/img_${DateTime.now().millisecondsSinceEpoch}_${asset!.id.hashCode}.jpg";
-        final saved = await f.copy(targetPath);
-        filePath = saved.path;
+      try {
+        final paths = await ScanImages.importBatch([
+          () async => await asset!.file ?? await asset!.originFile,
+        ]);
+        filePath = paths.single;
         return filePath;
+      } on FormatException {
+        return null;
       }
     }
     return null;
@@ -103,27 +95,29 @@ class ImageViewerPage extends StatefulWidget {
     this.onImageEdited,
     this.title,
     this.enablePdfConversion = true,
-  })  : items = items ??
-            (imageFile != null
-                ? [GalleryPreviewItem(id: imageFile.path, filePath: imageFile.path)]
-                : imagePath != null
-                    ? [GalleryPreviewItem(id: imagePath, filePath: imagePath)]
-                    : imageFiles != null
-                        ? imageFiles
-                            .map((f) => GalleryPreviewItem(
-                                  id: f.path,
-                                  filePath: f.path,
-                                ))
-                            .toList()
-                        : imagePaths != null
-                            ? imagePaths
-                                .map((p) => GalleryPreviewItem(
-                                      id: p,
-                                      filePath: p,
-                                    ))
-                                .toList()
-                            : []),
-        selectedIds = selectedIds ?? const [];
+  }) : items =
+           items ??
+           (imageFile != null
+               ? [
+                   GalleryPreviewItem(
+                     id: imageFile.path,
+                     filePath: imageFile.path,
+                   ),
+                 ]
+               : imagePath != null
+               ? [GalleryPreviewItem(id: imagePath, filePath: imagePath)]
+               : imageFiles != null
+               ? imageFiles
+                     .map(
+                       (f) => GalleryPreviewItem(id: f.path, filePath: f.path),
+                     )
+                     .toList()
+               : imagePaths != null
+               ? imagePaths
+                     .map((p) => GalleryPreviewItem(id: p, filePath: p))
+                     .toList()
+               : []),
+       selectedIds = selectedIds ?? const [];
 
   const ImageViewerPage.gallery({
     super.key,
@@ -228,8 +222,15 @@ class _ImageViewerPageState extends State<ImageViewerPage> {
             setState(() {
               item.filePath = updatedPath;
             });
-            PaintingBinding.instance.imageCache.evict(FileImage(File(updatedPath)));
+            PaintingBinding.instance.imageCache.evict(
+              FileImage(File(updatedPath)),
+            );
             widget.onImageEdited?.call(item.id, updatedPath);
+            if (updatedPath != path) {
+              Fluttertoast.showToast(
+                msg: 'Saved a separate copy as ${p.basename(updatedPath)}',
+              );
+            }
           },
         ),
       ),
@@ -246,10 +247,7 @@ class _ImageViewerPageState extends State<ImageViewerPage> {
     }
 
     SharePlus.instance.share(
-      ShareParams(
-        files: [XFile(path)],
-        text: p.basename(path),
-      ),
+      ShareParams(files: [XFile(path)], text: p.basename(path)),
     );
   }
 
@@ -423,10 +421,7 @@ class _ImageViewerPageState extends State<ImageViewerPage> {
         body: Center(
           child: Text(
             "No image to display",
-            style: GoogleFonts.outfit(
-              color: Colors.white70,
-              fontSize: 16.sp,
-            ),
+            style: GoogleFonts.outfit(color: Colors.white70, fontSize: 16.sp),
           ),
         ),
       );
@@ -461,7 +456,8 @@ class _ImageViewerPageState extends State<ImageViewerPage> {
                   initialScale: PhotoViewComputedScale.contained,
                   minScale: PhotoViewComputedScale.contained * 0.8,
                   maxScale: PhotoViewComputedScale.covered * 3.5,
-                  onTapUp: (context, details, controllerValue) => _toggleChrome(),
+                  onTapUp: (context, details, controllerValue) =>
+                      _toggleChrome(),
                   errorBuilder: (context, error, stackTrace) => Center(
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -498,7 +494,10 @@ class _ImageViewerPageState extends State<ImageViewerPage> {
               right: 0,
               child: SafeArea(
                 child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 14.w, vertical: 8.h),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 14.w,
+                    vertical: 8.h,
+                  ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [

@@ -14,7 +14,7 @@ import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfhawk/data/models/device_document_model.dart';
-import 'package:pdfhawk/data/models/writer_document_model.dart';
+import 'package:pdfhawk/logic/services/writer_archive.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/data/res/enum.dart';
 import 'package:pdfhawk/data/res/theme.dart';
@@ -77,20 +77,14 @@ class DocumentViewerHelper {
     if (category == DocumentCategory.hawk || ext == 'hawk') {
       try {
         final jsonMap = await HawkCryptoService.readHawkFile(file);
-        final writerDoc = WriterDocumentModel.fromJson(jsonMap);
-        if (!context.mounted) return;
-        final isAuto =
-            p.basename(file.path).toLowerCase().startsWith('autosaved_');
+        final archive = await WriterArchive.open(jsonMap);
+        if (!context.mounted) {
+          await archive.close();
+          return;
+        }
         await Navigator.push(
           context,
-          MaterialPageRoute(
-            builder: (context) => PdfWriterPage(
-              initialDeltaJson: writerDoc.quillDeltaJson,
-              initialOverlays: writerDoc.overlays,
-              sourceHawkFile: file,
-              isAutoSaved: isAuto,
-            ),
-          ),
+          MaterialPageRoute(builder: (_) => PdfWriterPage(archive: archive)),
         );
         onReturn?.call();
       } catch (e) {

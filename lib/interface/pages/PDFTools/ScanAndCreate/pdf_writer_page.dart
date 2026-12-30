@@ -14,357 +14,47 @@ import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:pdfhawk/logic/services/writer_archive.dart';
 import 'package:path/path.dart' as p;
-import 'package:pdf/pdf.dart' as pdf_types;
-import 'package:pdf/widgets.dart' as pw;
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/logic/services/storage_service.dart';
-import 'package:archive/archive.dart';
+import 'package:pdfhawk/logic/services/writer_pdf_export.dart';
+import 'package:pdfhawk/interface/globals/writer_margins.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_quill/quill_delta.dart';
 import 'package:pdfhawk/data/models/writer_document_model.dart';
 import 'package:pdfhawk/data/models/writer_element.dart';
+import 'package:pdfhawk/data/models/writer_layout.dart';
 import 'package:pdfhawk/data/res/enum.dart';
 import 'package:pdfhawk/interface/builders/local_image_builder.dart';
 import 'package:pdfhawk/interface/builders/shape_embed_builder.dart';
 import 'package:pdfhawk/interface/pages/FileViewers/pdf_reader_page.dart';
 import 'package:pdfhawk/interface/painters/shape_painter.dart';
 import 'package:fluttertoast/fluttertoast.dart';
-import 'package:hive_flutter/hive_flutter.dart';
+import 'package:pdfhawk/logic/services/writer_recovery.dart';
 import 'package:pdfhawk/logic/services/hawk_crypto_service.dart';
 import 'package:pdfhawk/interface/globals/resize_drag_wrapper.dart';
 
 class PdfWriterPage extends StatefulWidget {
   final List<WriterElement>? initialElements;
   final String? initialDeltaJson;
-  final List<WriterElement>? initialOverlays;
-  final File? sourceHawkFile;
-  final bool isAutoSaved;
+  final WriterArchive? archive;
+  final String? recoveryId;
 
   const PdfWriterPage({
     super.key,
     this.initialElements,
     this.initialDeltaJson,
-    this.initialOverlays,
-    this.sourceHawkFile,
-    this.isAutoSaved = false,
+    this.archive,
+    this.recoveryId,
   });
 
   @override
   State<PdfWriterPage> createState() => _PdfWriterPageState();
-
-  static String parseDocxToDeltaJson(File sourceFile) {
-    final delta = Delta();
-    double? pageWidth;
-    double? pageHeight;
-    double? marginTop;
-    double? marginBottom;
-    double? marginLeft;
-    double? marginRight;
-
-    try {
-      final bytes = sourceFile.readAsBytesSync();
-      final archive = ZipDecoder().decodeBytes(bytes);
-      final docFile = archive.findFile('word/document.xml');
-      if (docFile == null) return "[]";
-
-      final xmlContent = utf8.decode(docFile.content as List<int>);
-
-      // Extract page size and margins
-      final pgSzRegExp = RegExp(r'<w:pgSz\b[^>]*>');
-      final pgMarRegExp = RegExp(r'<w:pgMar\b[^>]*>');
-
-      final wRegExp = RegExp(r'w:w="([^"]*)"');
-      final hRegExp = RegExp(r'w:h="([^"]*)"');
-      final topRegExp = RegExp(r'w:top="([^"]*)"');
-      final bottomRegExp = RegExp(r'w:bottom="([^"]*)"');
-      final leftRegExp = RegExp(r'w:left="([^"]*)"');
-      final rightRegExp = RegExp(r'w:right="([^"]*)"');
-
-      final pgSzMatch = pgSzRegExp.firstMatch(xmlContent);
-      if (pgSzMatch != null) {
-        final tag = pgSzMatch.group(0) ?? '';
-        final wMatch = wRegExp.firstMatch(tag);
-        final hMatch = hRegExp.firstMatch(tag);
-        if (wMatch != null) {
-          final val = double.tryParse(wMatch.group(1) ?? '');
-          if (val != null) pageWidth = val / 20.0;
-        }
-        if (hMatch != null) {
-          final val = double.tryParse(hMatch.group(1) ?? '');
-          if (val != null) pageHeight = val / 20.0;
-        }
-      }
-
-      final pgMarMatch = pgMarRegExp.firstMatch(xmlContent);
-      if (pgMarMatch != null) {
-        final tag = pgMarMatch.group(0) ?? '';
-        final topM = topRegExp.firstMatch(tag);
-        final bottomM = bottomRegExp.firstMatch(tag);
-        final leftM = leftRegExp.firstMatch(tag);
-        final rightM = rightRegExp.firstMatch(tag);
-
-        if (topM != null) {
-          final val = double.tryParse(topM.group(1) ?? '');
-          if (val != null) marginTop = val / 20.0;
-        }
-        if (bottomM != null) {
-          final val = double.tryParse(bottomM.group(1) ?? '');
-          if (val != null) marginBottom = val / 20.0;
-        }
-        if (leftM != null) {
-          final val = double.tryParse(leftM.group(1) ?? '');
-          if (val != null) marginLeft = val / 20.0;
-        }
-        if (rightM != null) {
-          final val = double.tryParse(rightM.group(1) ?? '');
-          if (val != null) marginRight = val / 20.0;
-        }
-      }
-
-      final pRegExp = RegExp(r'<w:p\b[^>]*>(.*?)</w:p>', dotAll: true);
-      final rRegExp = RegExp(r'<w:r\b[^>]*>(.*?)</w:r>', dotAll: true);
-      final rPrRegExp = RegExp(r'<w:rPr\b[^>]*>(.*?)</w:rPr>', dotAll: true);
-      final tRegExp = RegExp(r'<w:t\b[^>]*>(.*?)</w:t>', dotAll: true);
-      final pPrRegExp = RegExp(r'<w:pPr\b[^>]*>(.*?)</w:pPr>', dotAll: true);
-      final pStyleRegExp = RegExp(r'<w:pStyle\b[^>]*w:val="([^"]*)"');
-      final colorRegExp = RegExp(r'<w:color\b[^>]*w:val="([^"]*)"');
-      final spacingRegExp = RegExp(r'<w:spacing\b[^>]*/?>');
-      final beforeRegExp = RegExp(r'w:before="([^"]*)"');
-      final afterRegExp = RegExp(r'w:after="([^"]*)"');
-      final szRegExp = RegExp(r'<w:sz\b[^>]*w:val="([^"]*)"');
-      final rFontsRegExp = RegExp(
-        r'<w:rFonts\b[^>]*w:(?:ascii|hAnsi)="([^"]*)"',
-      );
-
-      for (final pMatch in pRegExp.allMatches(xmlContent)) {
-        final pBody = pMatch.group(1) ?? '';
-
-        // Check paragraph properties for headers and spacing
-        int? headerLevel;
-        double? spaceBefore;
-        double? spaceAfter;
-        final pPrMatch = pPrRegExp.firstMatch(pBody);
-        if (pPrMatch != null) {
-          final pPrBody = pPrMatch.group(1) ?? '';
-          final styleMatch = pStyleRegExp.firstMatch(pPrBody);
-          if (styleMatch != null) {
-            final styleVal = styleMatch.group(1)?.toLowerCase() ?? '';
-            if (styleVal.contains('heading1') ||
-                styleVal == 'heading 1' ||
-                styleVal == 'h1') {
-              headerLevel = 1;
-            } else if (styleVal.contains('heading2') ||
-                styleVal == 'heading 2' ||
-                styleVal == 'h2') {
-              headerLevel = 2;
-            } else if (styleVal.contains('heading3') ||
-                styleVal == 'heading 3' ||
-                styleVal == 'h3') {
-              headerLevel = 3;
-            }
-          }
-          final spacingMatch = spacingRegExp.firstMatch(pPrBody);
-          if (spacingMatch != null) {
-            final spacingTag = spacingMatch.group(0) ?? '';
-            final beforeMatch = beforeRegExp.firstMatch(spacingTag);
-            if (beforeMatch != null) {
-              final beforeVal = double.tryParse(beforeMatch.group(1) ?? '');
-              if (beforeVal != null) {
-                spaceBefore = beforeVal / 20.0;
-              }
-            }
-            final afterMatch = afterRegExp.firstMatch(spacingTag);
-            if (afterMatch != null) {
-              final afterVal = double.tryParse(afterMatch.group(1) ?? '');
-              if (afterVal != null) {
-                spaceAfter = afterVal / 20.0;
-              }
-            }
-          }
-        }
-
-        bool hasContent = false;
-        for (final rMatch in rRegExp.allMatches(pBody)) {
-          final rBody = rMatch.group(1) ?? '';
-
-          // Parse run properties
-          final attrs = <String, dynamic>{};
-          final rPrMatch = rPrRegExp.firstMatch(rBody);
-          if (rPrMatch != null) {
-            final rPrBody = rPrMatch.group(1) ?? '';
-
-            if (rPrBody.contains('<w:b/>') ||
-                rPrBody.contains('<w:b ') ||
-                rPrBody.contains('<w:bCs/>') ||
-                rPrBody.contains('<w:bCs ')) {
-              attrs['bold'] = true;
-            }
-            if (rPrBody.contains('<w:i/>') ||
-                rPrBody.contains('<w:i ') ||
-                rPrBody.contains('<w:iCs/>') ||
-                rPrBody.contains('<w:iCs ')) {
-              attrs['italic'] = true;
-            }
-            if (rPrBody.contains('<w:u ') || rPrBody.contains('<w:u/>')) {
-              attrs['underline'] = true;
-            }
-            if (rPrBody.contains('<w:strike') ||
-                rPrBody.contains('<w:dstrike')) {
-              attrs['strike'] = true;
-            }
-            final colorMatch = colorRegExp.firstMatch(rPrBody);
-            if (colorMatch != null) {
-              final colorVal = colorMatch.group(1);
-              if (colorVal != null && colorVal.length == 6) {
-                attrs['color'] = '#$colorVal';
-              }
-            }
-            final fontMatch = rFontsRegExp.firstMatch(rPrBody);
-            if (fontMatch != null) {
-              final fontVal = fontMatch.group(1);
-              if (fontVal != null && fontVal.isNotEmpty) {
-                attrs['font'] = fontVal;
-              }
-            }
-            final szMatch = szRegExp.firstMatch(rPrBody);
-            if (szMatch != null) {
-              final szVal = double.tryParse(szMatch.group(1) ?? '');
-              if (szVal != null) {
-                attrs['size'] = (szVal / 2.0).toString();
-              }
-            }
-          }
-
-          // Extract text inside the run
-          final tBuffer = StringBuffer();
-          for (final tMatch in tRegExp.allMatches(rBody)) {
-            var txt = tMatch.group(1) ?? '';
-            txt = txt
-                .replaceAll('&amp;', '&')
-                .replaceAll('&lt;', '<')
-                .replaceAll('&gt;', '>')
-                .replaceAll('&quot;', '"')
-                .replaceAll('&apos;', "'");
-            tBuffer.write(txt);
-          }
-          final rText = tBuffer.toString();
-          if (rText.isNotEmpty) {
-            delta.insert(rText, attrs.isNotEmpty ? attrs : null);
-            hasContent = true;
-          }
-        }
-
-        // Fallback for raw text without runs
-        if (!hasContent) {
-          final tBuffer = StringBuffer();
-          for (final tMatch in tRegExp.allMatches(pBody)) {
-            var txt = tMatch.group(1) ?? '';
-            txt = txt
-                .replaceAll('&amp;', '&')
-                .replaceAll('&lt;', '<')
-                .replaceAll('&gt;', '>')
-                .replaceAll('&quot;', '"')
-                .replaceAll('&apos;', "'");
-            tBuffer.write(txt);
-          }
-          final pText = tBuffer.toString().trim();
-          if (pText.isNotEmpty) {
-            delta.insert(pText);
-            hasContent = true;
-          }
-        }
-
-        if (hasContent ||
-            headerLevel != null ||
-            spaceBefore != null ||
-            spaceAfter != null) {
-          final lineAttrs = <String, dynamic>{};
-          if (headerLevel != null) {
-            lineAttrs['header'] = headerLevel;
-          }
-          if (spaceBefore != null) {
-            lineAttrs['spaceBefore'] = spaceBefore;
-          }
-          if (spaceAfter != null) {
-            lineAttrs['spaceAfter'] = spaceAfter;
-          }
-          delta.insert('\n', lineAttrs.isNotEmpty ? lineAttrs : null);
-        }
-      }
-    } catch (e) {
-      debugPrint("Error parsing docx to delta: $e");
-    }
-
-    if (delta.isEmpty) {
-      delta.insert("\n");
-    }
-
-    final resultMap = {
-      'deltaJson': jsonEncode(delta.toJson()),
-      '?pageWidth': pageWidth,
-      '?pageHeight': pageHeight,
-      '?marginTop': marginTop,
-      '?marginBottom': marginBottom,
-      '?marginLeft': marginLeft,
-      '?marginRight': marginRight,
-    };
-
-    return jsonEncode(resultMap);
-  }
-
-  // Fallback helper for legacy element parsing
-  static List<WriterElement> parseDocx(File sourceFile) {
-    final List<WriterElement> list = [];
-    try {
-      final bytes = sourceFile.readAsBytesSync();
-      final archive = ZipDecoder().decodeBytes(bytes);
-      final docFile = archive.findFile('word/document.xml');
-      if (docFile == null) return [];
-
-      final xmlContent = utf8.decode(docFile.content as List<int>);
-
-      final pRegExp = RegExp(r'<w:p\b[^>]*>(.*?)</w:p>');
-      final tRegExp = RegExp(r'<w:t\b[^>]*>(.*?)</w:t>');
-
-      int index = 0;
-      for (final pMatch in pRegExp.allMatches(xmlContent)) {
-        final pBody = pMatch.group(1) ?? '';
-        final tBuffer = StringBuffer();
-        for (final tMatch in tRegExp.allMatches(pBody)) {
-          var txt = tMatch.group(1) ?? '';
-          txt = txt
-              .replaceAll('&amp;', '&')
-              .replaceAll('&lt;', '<')
-              .replaceAll('&gt;', '>')
-              .replaceAll('&quot;', '"')
-              .replaceAll('&apos;', "'");
-          tBuffer.write(txt);
-        }
-        final pText = tBuffer.toString().trim();
-        if (pText.isNotEmpty) {
-          list.add(
-            WriterElement(
-              id: "element_docx_${index}_${DateTime.now().millisecondsSinceEpoch}",
-              type: ElementType.text,
-              textContent: pText,
-              isOverlay: false,
-              fontSize: 14.0,
-              fontFamily: "Roboto",
-            ),
-          );
-          index++;
-        }
-      }
-    } catch (e) {
-      debugPrint("Error parsing docx: $e");
-    }
-    return list;
-  }
 }
 
-class _PdfWriterPageState extends State<PdfWriterPage> {
+class _PdfWriterPageState extends State<PdfWriterPage>
+    with WidgetsBindingObserver {
   late WriterDocumentModel _document;
   late QuillController _quillController;
   late FocusNode _editorFocusNode;
@@ -373,8 +63,13 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
   bool _isSaving = false;
   bool _isAutoSaving = false;
 
-  File? _sourceHawkFile;
-  bool _isAutoSavedSession = false;
+  late final WriterRecovery _recovery;
+  late final StreamSubscription _changes;
+  int _revision = 0;
+
+  final _paperScroll = ScrollController();
+  final _paperKey = GlobalKey();
+  WriterLayout get _layout => WriterLayout(_pageWidth, _pageHeight);
 
   double? _pageWidth;
   double? _pageHeight;
@@ -390,39 +85,33 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
   @override
   void initState() {
     super.initState();
-    _sourceHawkFile = widget.sourceHawkFile;
-    _isAutoSavedSession =
-        widget.isAutoSaved ||
-        (_sourceHawkFile != null &&
-            p
-                .basename(_sourceHawkFile!.path)
-                .toLowerCase()
-                .startsWith('autosaved_'));
+    _recovery = WriterRecovery(widget.recoveryId);
+    WidgetsBinding.instance.addObserver(this);
     Document quillDoc;
     List<WriterElement> restoredOverlays = [];
-    if (widget.initialDeltaJson != null) {
+    final draft = widget.archive?.document;
+    if (draft != null) {
+      quillDoc = Document.fromDelta(
+        Delta.fromJson(jsonDecode(draft.quillDeltaJson) as List),
+      );
+      restoredOverlays = draft.overlays;
+      _pageWidth = draft.pageWidth;
+      _pageHeight = draft.pageHeight;
+      _marginTop = draft.marginTop;
+      _marginBottom = draft.marginBottom;
+      _marginLeft = draft.marginLeft;
+      _marginRight = draft.marginRight;
+      final color = int.tryParse(draft.pageColorHex ?? '', radix: 16);
+      if (color != null) _pageColor = Color(color);
+    } else if (widget.initialDeltaJson != null) {
       try {
-        final decoded =
-            jsonDecode(widget.initialDeltaJson!) as Map<String, dynamic>;
-        if (decoded.containsKey('deltaJson')) {
-          final list = jsonDecode(decoded['deltaJson'] as String) as List;
-          quillDoc = Document.fromDelta(Delta.fromJson(list));
-
-          _pageWidth = (decoded['pageWidth'] as num?)?.toDouble();
-          _pageHeight = (decoded['pageHeight'] as num?)?.toDouble();
-          _marginTop = (decoded['marginTop'] as num?)?.toDouble();
-          _marginBottom = (decoded['marginBottom'] as num?)?.toDouble();
-          _marginLeft = (decoded['marginLeft'] as num?)?.toDouble();
-          _marginRight = (decoded['marginRight'] as num?)?.toDouble();
-          if (decoded['pageColorHex'] != null) {
-            try {
-              final hexStr = decoded['pageColorHex'] as String;
-              _pageColor = Color(int.parse(hexStr, radix: 16));
-            } catch (_) {}
-          }
-        } else if (decoded.containsKey('quillDeltaJson')) {
-          final list = jsonDecode(decoded['quillDeltaJson'] as String) as List;
-          quillDoc = Document.fromDelta(Delta.fromJson(list));
+        final decoded = jsonDecode(widget.initialDeltaJson!);
+        if (decoded is Map<String, dynamic>) {
+          final encodedDelta =
+              decoded['deltaJson'] ?? decoded['quillDeltaJson'];
+          quillDoc = Document.fromDelta(
+            Delta.fromJson(jsonDecode(encodedDelta as String) as List),
+          );
 
           _pageWidth = (decoded['pageWidth'] as num?)?.toDouble();
           _pageHeight = (decoded['pageHeight'] as num?)?.toDouble();
@@ -437,18 +126,11 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
             } catch (_) {}
           }
         } else {
-          final list = decoded as List;
-          quillDoc = Document.fromDelta(Delta.fromJson(list));
+          quillDoc = Document.fromDelta(Delta.fromJson(decoded as List));
         }
       } catch (_) {
-        try {
-          final list = jsonDecode(widget.initialDeltaJson!) as List;
-          quillDoc = Document.fromDelta(Delta.fromJson(list));
-        } catch (_) {
-          quillDoc = Document();
-        }
+        quillDoc = Document();
       }
-      restoredOverlays = widget.initialOverlays ?? [];
     } else if (widget.initialElements != null &&
         widget.initialElements!.isNotEmpty) {
       // Build a delta from text elements
@@ -495,17 +177,28 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       pageColorHex: initialPageHex,
     );
 
-    _quillController.addListener(() {
-      _checkAutoPageCreation();
+    _changes = _quillController.document.changes.listen((_) {
       _scheduleDebouncedAutoSave();
     });
+    if (widget.initialDeltaJson != null) _scheduleDebouncedAutoSave();
+  }
 
-    _autoSave();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused &&
+        (_autoSaveTimer?.isActive ?? false)) {
+      unawaited(_autoSave());
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _autoSaveTimer?.cancel();
+    _changes.cancel();
+    final archive = widget.archive;
+    if (archive != null) unawaited(_recovery.idle.then((_) => archive.close()));
+    _paperScroll.dispose();
     _editorFocusNode.dispose();
     _quillController.dispose();
     super.dispose();
@@ -530,54 +223,40 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
   }
 
   void _scheduleDebouncedAutoSave() {
+    _revision++;
     _autoSaveTimer?.cancel();
-    _autoSaveTimer = Timer(const Duration(milliseconds: 800), () {
-      _updateQuillJson();
-      _autoSave();
-    });
+    _autoSaveTimer = Timer(const Duration(milliseconds: 800), _autoSave);
   }
 
-  // --- AUTO-SAVE STORAGE & HAWK ENCRYPTION ---
   Future<void> _autoSave() async {
-    if (mounted) {
-      setState(() {
-        _isAutoSaving = true;
-      });
-    }
+    if (!mounted) return;
+    _autoSaveTimer?.cancel();
+    _updateQuillJson();
+    final revision = ++_revision;
+    setState(() => _isAutoSaving = true);
     try {
-      final jsonMap = _document.toJson();
-      final box = Hive.box('pdfhawk_box');
-      await box.put('ongoing_writer_session', jsonMap);
-
-      final dir = await getApplicationDocumentsDirectory();
-      final file = File("${dir.path}/auto_save_writer.json");
-      await file.writeAsString(jsonEncode(jsonMap));
-    } catch (e) {
-      debugPrint("Auto-save failed: $e");
-    } finally {
+      await _recovery.write(_document.toJson());
+    } catch (_) {
       if (mounted) {
-        await Future.delayed(const Duration(milliseconds: 400));
-        if (mounted) {
-          setState(() {
-            _isAutoSaving = false;
-          });
-        }
+        plainToast(
+          msg: 'Recovery save failed. Save a .hawk copy before closing.',
+        );
+      }
+    } finally {
+      if (mounted && (revision == _revision || _isSaving)) {
+        setState(() => _isAutoSaving = false);
       }
     }
   }
 
-  Future<void> _clearAutoSave() async {
+  Future<bool> _clearAutoSave() async {
+    _autoSaveTimer?.cancel();
     try {
-      final box = Hive.box('pdfhawk_box');
-      await box.delete('ongoing_writer_session');
-
-      final dir = await getApplicationDocumentsDirectory();
-      final file = File("${dir.path}/auto_save_writer.json");
-      if (await file.exists()) {
-        await file.delete();
-      }
-    } catch (e) {
-      debugPrint("Failed to clear auto-save: $e");
+      await _recovery.clear();
+      return true;
+    } catch (_) {
+      if (mounted) plainToast(msg: 'Could not remove the recovery draft.');
+      return false;
     }
   }
 
@@ -630,12 +309,10 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
         final isDark = theme.brightness == Brightness.dark;
 
         return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: allradius(16.r),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: allradius(16.r)),
           backgroundColor: isDark ? const Color(0xFF1E1E1E) : Colors.white,
           title: Text(
-            "Save Encrypted Document (.hawk)",
+            "Save a new document (.hawk)",
             style: GoogleFonts.outfit(
               fontWeight: FontWeight.bold,
               fontSize: 18.sp,
@@ -647,7 +324,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                "Enter a file name for your encrypted .hawk document:",
+                "Choose a name. If it already exists, a number will be added.",
                 style: GoogleFonts.instrumentSans(
                   fontSize: 13.sp,
                   color: isDark ? Colors.grey.shade400 : Colors.grey.shade700,
@@ -660,9 +337,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
                 decoration: InputDecoration(
                   labelText: "Document Name",
                   suffixText: ".hawk",
-                  border: OutlineInputBorder(
-                    borderRadius: allradius(10.r),
-                  ),
+                  border: OutlineInputBorder(borderRadius: allradius(10.r)),
                 ),
               ),
             ],
@@ -684,39 +359,35 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       },
     );
 
-    if (docName != null && docName.isNotEmpty) {
+    if (docName != null && docName.isNotEmpty && mounted) {
+      _autoSaveTimer?.cancel();
+      final savedRevision = _revision;
+      setState(() => _isSaving = true);
       try {
         final file = await HawkCryptoService.saveHawkFile(
           docName,
           _document.toJson(),
         );
-        await _clearAutoSave();
-
-        // If this document was opened from an auto-saved file, delete the old auto-saved file
-        if (_sourceHawkFile != null && _isAutoSavedSession) {
-          if (_sourceHawkFile!.path != file.path) {
-            try {
-              await HawkCryptoService.deleteHawkFile(_sourceHawkFile!);
-            } catch (e) {
-              debugPrint("Failed to delete auto-saved source file: $e");
-            }
-          }
-          _sourceHawkFile = file;
-          _isAutoSavedSession = false;
-        }
-
+        if (_revision == savedRevision) await _clearAutoSave();
         plainToast(msg: "Document saved as '${p.basename(file.path)}'!");
         return true;
       } catch (e) {
-        plainToast(msg: "Something went wrong, Unable to save file!");
+        if (mounted) _scheduleDebouncedAutoSave();
+        plainToast(
+          msg:
+              "Could not save this draft. Check its images and storage location.",
+        );
         debugPrint(e.toString());
         return false;
+      } finally {
+        if (mounted) setState(() => _isSaving = false);
       }
     }
     return false;
   }
 
   Future<bool> onBack() async {
+    if (_isSaving) return false;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
@@ -725,9 +396,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       barrierDismissible: false,
       builder: (dialogContext) {
         return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: allradius(20.r),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: allradius(20.r)),
           backgroundColor: isDark ? const Color(0xFF1E1E24) : Colors.white,
           title: Row(
             children: [
@@ -757,7 +426,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
             ],
           ),
           content: Text(
-            "Do you want to save your document before exiting, or discard all changes? Discarding will remove all auto-saved data so no accidental files are left on your device.",
+            "Save an editable copy before closing? Discard removes only this recovery draft. Existing files are kept.",
             style: GoogleFonts.inter(
               fontSize: 12.5.sp,
               color: isDark ? Colors.grey.shade400 : Colors.grey.shade700,
@@ -794,9 +463,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
               ),
               style: OutlinedButton.styleFrom(
                 side: const BorderSide(color: Colors.redAccent, width: 1),
-                shape: RoundedRectangleBorder(
-                  borderRadius: allradius(10.r),
-                ),
+                shape: RoundedRectangleBorder(borderRadius: allradius(10.r)),
               ),
             ),
             // 3. Save Document
@@ -813,9 +480,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
               ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: theme.colorScheme.primary,
-                shape: RoundedRectangleBorder(
-                  borderRadius: allradius(10.r),
-                ),
+                shape: RoundedRectangleBorder(borderRadius: allradius(10.r)),
               ),
             ),
           ],
@@ -832,7 +497,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       }
       return false;
     } else if (action == 'delete') {
-      await _clearAutoSave();
+      if (!await _clearAutoSave()) return false;
       Fluttertoast.showToast(
         msg: "Document changes discarded.",
         toastLength: Toast.LENGTH_SHORT,
@@ -886,6 +551,18 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       );
     }
 
+    if (!mounted) return;
+    final width = _paperKey.currentContext?.size?.width;
+    if (_paperScroll.hasClients && width != null && width > 0) {
+      newElement.y += _paperScroll.offset * _layout.width / width;
+    }
+    final frame = _layout.bounds(newElement);
+    newElement = newElement.copyWith(
+      x: frame.left,
+      y: frame.top,
+      width: frame.width,
+      height: frame.height,
+    );
     setState(() {
       _document.overlays.add(newElement);
       _selectedElementId = id;
@@ -982,104 +659,13 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
     });
 
     try {
-      final pdf = pw.Document();
-      // Standard A4 page format (or custom page dimensions if provided)
-      final double pdfWidth = _pageWidth ?? pdf_types.PdfPageFormat.a4.width;
-      final double pdfHeight = _pageHeight ?? pdf_types.PdfPageFormat.a4.height;
-      final pdfPageFormat = pdf_types.PdfPageFormat(pdfWidth, pdfHeight);
-
-      final double marginTopPdf = _marginTop ?? 36.0;
-      final double marginBottomPdf = _marginBottom ?? 36.0;
-      final double marginLeftPdf = _marginLeft ?? 36.0;
-      final double marginRightPdf = _marginRight ?? 36.0;
-
-      final pdfPageTheme = pw.PageTheme(
-        pageFormat: pdfPageFormat,
-        margin: pw.EdgeInsets.only(
-          left: marginLeftPdf,
-          right: marginRightPdf,
-          top: marginTopPdf,
-          bottom: marginBottomPdf,
-        ),
-        buildBackground: (pw.Context context) {
-          if (_pageColor != null && _pageColor != Colors.white) {
-            return pw.FullPage(
-              ignoreMargins: true,
-              child: pw.Container(
-                color: pdf_types.PdfColor.fromInt(_pageColor!.toARGB32()),
-              ),
-            );
-          }
-          return pw.SizedBox();
-        },
-      );
-
-      final List<pw.Widget> multiPageContent =
-          _compileQuillDeltaToMultiPageWidgets(_document.quillDeltaJson);
-
-      // Append any overlay elements if present
-      if (_document.overlays.isNotEmpty) {
-        multiPageContent.add(
-          pw.Padding(
-            padding: const pw.EdgeInsets.symmetric(vertical: 12),
-            child: pw.Divider(color: pdf_types.PdfColors.grey300),
-          ),
-        );
-        for (var el in _document.overlays) {
-          multiPageContent.add(
-            pw.Padding(
-              padding: const pw.EdgeInsets.symmetric(vertical: 8),
-              child: _buildPdfElementWidget(
-                el,
-                pdfWidth - marginLeftPdf - marginRightPdf,
-              ),
-            ),
-          );
-        }
-      }
-
-      pdf.addPage(
-        pw.MultiPage(
-          pageTheme: pdfPageTheme,
-          header: (pw.Context context) {
-            return pw.SizedBox(height: 4);
-          },
-          footer: (pw.Context context) {
-            return pw.Container(
-              alignment: pw.Alignment.centerRight,
-              margin: const pw.EdgeInsets.only(top: 8),
-              child: pw.Text(
-                "Page ${context.pageNumber} of ${context.pagesCount}",
-                style: const pw.TextStyle(
-                  fontSize: 9,
-                  color: pdf_types.PdfColors.grey600,
-                ),
-              ),
-            );
-          },
-          build: (pw.Context context) => multiPageContent,
-        ),
-      );
-
       final suggestedName = _getSuggestedFileName(fallback: "WriterExport");
       final outputFile = await StorageService.saveExportedFile(
         fileName: "$suggestedName.pdf",
-        bytes: await pdf.save(),
+        bytes: await WriterPdfExport.compile(_document),
       );
 
-      await _clearAutoSave();
-
-      // If this document was opened from an auto-saved file, delete the old auto-saved file
-      if (_sourceHawkFile != null && _isAutoSavedSession) {
-        try {
-          await HawkCryptoService.deleteHawkFile(_sourceHawkFile!);
-          _sourceHawkFile = null;
-          _isAutoSavedSession = false;
-        } catch (e) {
-          debugPrint("Failed to delete auto-saved source file on export: $e");
-        }
-      }
-
+      // PDF export never consumes the editable source or its recovery record.
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -1115,461 +701,6 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       }
     }
   }
-
-  List<pw.Widget> _compileQuillDeltaToMultiPageWidgets(String deltaJson) {
-    final List<pw.Widget> widgets = [];
-    try {
-      final list = jsonDecode(deltaJson) as List;
-      final delta = Delta.fromJson(list);
-      final lines = _splitDeltaIntoLines(delta);
-
-      int orderedListCounter = 1;
-
-      for (int lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-        final line = lines[lineIndex];
-        bool isEmbed = false;
-        pw.Widget? embedWidget;
-
-        for (var op in line.ops) {
-          if (op.data is Map) {
-            final dataMap = op.data as Map;
-            if (dataMap.containsKey('image')) {
-              final imagePath = dataMap['image'] as String;
-              final imageFile = File(imagePath);
-              if (imageFile.existsSync()) {
-                final pdfImage = pw.MemoryImage(imageFile.readAsBytesSync());
-                isEmbed = true;
-                embedWidget = pw.Center(
-                  child: pw.Container(
-                    margin: const pw.EdgeInsets.symmetric(vertical: 8),
-                    child: pw.Image(
-                      pdfImage,
-                      width: 260,
-                      height: 200,
-                      fit: pw.BoxFit.contain,
-                    ),
-                  ),
-                );
-              }
-            } else if (dataMap.containsKey('shape')) {
-              try {
-                final value = dataMap['shape'] as String;
-                final shapeData = jsonDecode(value) as Map<String, dynamic>;
-                final shapeStr =
-                    shapeData['shapeType'] as String? ?? 'rectangle';
-                final fillColorVal = shapeData['fillColor'] as int?;
-                final borderColorVal = shapeData['borderColor'] as int?;
-                final borderWidth = (shapeData['borderWidth'] as num? ?? 1.0)
-                    .toDouble();
-                final w = (shapeData['width'] as num? ?? 100.0).toDouble();
-                final h = (shapeData['height'] as num? ?? 60.0).toDouble();
-
-                final fillColor = fillColorVal != null
-                    ? pdf_types.PdfColor.fromInt(fillColorVal)
-                    : null;
-                final borderColor = borderColorVal != null
-                    ? pdf_types.PdfColor.fromInt(borderColorVal)
-                    : pdf_types.PdfColors.black;
-
-                isEmbed = true;
-
-                pw.Widget shapePdfWidget;
-                if (shapeStr == 'circle') {
-                  shapePdfWidget = pw.Container(
-                    width: w,
-                    height: h,
-                    decoration: pw.BoxDecoration(
-                      shape: pw.BoxShape.circle,
-                      color: fillColor,
-                      border: pw.Border.all(
-                        color: borderColor,
-                        width: borderWidth,
-                      ),
-                    ),
-                  );
-                } else if (shapeStr == 'oval') {
-                  shapePdfWidget = pw.Container(
-                    width: w,
-                    height: h,
-                    decoration: pw.BoxDecoration(
-                      borderRadius: pw.BorderRadius.all(
-                        pw.Radius.elliptical(w / 2, h / 2),
-                      ),
-                      color: fillColor,
-                      border: pw.Border.all(
-                        color: borderColor,
-                        width: borderWidth,
-                      ),
-                    ),
-                  );
-                } else {
-                  shapePdfWidget = pw.Container(
-                    width: w,
-                    height: h,
-                    decoration: pw.BoxDecoration(
-                      color: fillColor,
-                      border: pw.Border.all(
-                        color: borderColor,
-                        width: borderWidth,
-                      ),
-                    ),
-                  );
-                }
-
-                embedWidget = pw.Center(
-                  child: pw.Padding(
-                    padding: const pw.EdgeInsets.symmetric(vertical: 8),
-                    child: shapePdfWidget,
-                  ),
-                );
-              } catch (e) {
-                debugPrint("Error parsing inline shape for pdf: $e");
-              }
-            }
-            if (isEmbed) break;
-          }
-        }
-
-        if (isEmbed && embedWidget != null) {
-          widgets.add(embedWidget);
-          orderedListCounter = 1;
-          continue;
-        }
-
-        final lineAttr = line.attributes;
-        final header = lineAttr?['header'];
-        final listAttr = lineAttr?['list'];
-        final blockquote = lineAttr?['blockquote'] == true;
-        final codeBlock = lineAttr?['code-block'] == true;
-        final alignAttr = lineAttr?['align'] as String?;
-
-        pw.TextAlign textAlign = pw.TextAlign.left;
-        if (alignAttr == 'center') {
-          textAlign = pw.TextAlign.center;
-        } else if (alignAttr == 'right') {
-          textAlign = pw.TextAlign.right;
-        } else if (alignAttr == 'justify') {
-          textAlign = pw.TextAlign.justify;
-        }
-
-        double baseFontSize = 11.0;
-        pw.Font baseFont = pw.Font.helvetica();
-        bool isHeaderBold = false;
-
-        if (header == 1) {
-          baseFontSize = 20.0;
-          baseFont = pw.Font.helveticaBold();
-          isHeaderBold = true;
-        } else if (header == 2) {
-          baseFontSize = 16.0;
-          baseFont = pw.Font.helveticaBold();
-          isHeaderBold = true;
-        } else if (header == 3) {
-          baseFontSize = 13.0;
-          baseFont = pw.Font.helveticaBold();
-          isHeaderBold = true;
-        }
-
-        final children = <pw.InlineSpan>[];
-
-        for (var op in line.ops) {
-          if (op.data is! String) continue;
-          final text = op.data as String;
-          if (text == '\n') continue;
-
-          final attr = op.attributes;
-          final bold = attr?['bold'] == true || isHeaderBold;
-          final italic = attr?['italic'] == true;
-          final underline = attr?['underline'] == true;
-          final strike = attr?['strike'] == true;
-          final colorHex = attr?['color'] as String?;
-          final backgroundHex = attr?['background'] as String?;
-          final fontName = attr?['font'] as String?;
-
-          pw.Font currentFont;
-          final fontNameLower = fontName?.toLowerCase();
-          if (codeBlock ||
-              (fontNameLower != null &&
-                  (fontNameLower.contains('courier') ||
-                      fontNameLower.contains('mono') ||
-                      fontNameLower.contains('consolas')))) {
-            if (bold && italic) {
-              currentFont = pw.Font.courierBoldOblique();
-            } else if (bold) {
-              currentFont = pw.Font.courierBold();
-            } else if (italic) {
-              currentFont = pw.Font.courierOblique();
-            } else {
-              currentFont = pw.Font.courier();
-            }
-          } else if (fontNameLower != null &&
-              (fontNameLower.contains('times') ||
-                  fontNameLower.contains('serif') ||
-                  fontNameLower.contains('georgia') ||
-                  fontNameLower.contains('playfair') ||
-                  fontNameLower.contains('lora'))) {
-            if (bold && italic) {
-              currentFont = pw.Font.timesBoldItalic();
-            } else if (bold) {
-              currentFont = pw.Font.timesBold();
-            } else if (italic) {
-              currentFont = pw.Font.timesItalic();
-            } else {
-              currentFont = pw.Font.times();
-            }
-          } else {
-            if (bold && italic) {
-              currentFont = pw.Font.helveticaBoldOblique();
-            } else if (bold) {
-              currentFont = pw.Font.helveticaBold();
-            } else if (italic) {
-              currentFont = pw.Font.helveticaOblique();
-            } else {
-              currentFont = isHeaderBold ? pw.Font.helveticaBold() : baseFont;
-            }
-          }
-
-          pdf_types.PdfColor textColor = pdf_types.PdfColors.black;
-          if (colorHex != null) {
-            try {
-              textColor = pdf_types.PdfColor.fromHex(colorHex);
-            } catch (_) {}
-          }
-
-          pw.BoxDecoration? bg;
-          if (backgroundHex != null) {
-            try {
-              bg = pw.BoxDecoration(
-                color: pdf_types.PdfColor.fromHex(backgroundHex),
-              );
-            } catch (_) {}
-          }
-
-          double currentFontSize = baseFontSize;
-          if (attr != null && attr.containsKey('size')) {
-            final sizeVal = attr['size'];
-            if (sizeVal is num) {
-              currentFontSize = sizeVal.toDouble();
-            } else if (sizeVal is String) {
-              final parsedNum = double.tryParse(sizeVal);
-              if (parsedNum != null) {
-                currentFontSize = parsedNum;
-              } else if (sizeVal == 'small') {
-                currentFontSize = 8.5;
-              } else if (sizeVal == 'large') {
-                currentFontSize = 16.0;
-              } else if (sizeVal == 'huge') {
-                currentFontSize = 22.0;
-              }
-            }
-          }
-
-          final spanStyle = pw.TextStyle(
-            font: currentFont,
-            fontSize: currentFontSize,
-            fontStyle: italic ? pw.FontStyle.italic : pw.FontStyle.normal,
-            decoration: pw.TextDecoration.combine([
-              if (underline) pw.TextDecoration.underline,
-              if (strike) pw.TextDecoration.lineThrough,
-            ]),
-            color: textColor,
-            background: bg,
-          );
-
-          children.add(pw.TextSpan(text: text, style: spanStyle));
-        }
-
-        if (children.isEmpty) {
-          // Empty newline line
-          widgets.add(pw.SizedBox(height: baseFontSize * 1.2));
-          orderedListCounter = 1;
-          continue;
-        }
-
-        pw.Widget lineWidget = pw.RichText(
-          textAlign: textAlign,
-          text: pw.TextSpan(children: children),
-        );
-
-        if (listAttr == 'bullet') {
-          orderedListCounter = 1;
-          lineWidget = pw.Padding(
-            padding: const pw.EdgeInsets.only(left: 12),
-            child: pw.Row(
-              crossAxisAlignment: pw.CrossAxisAlignment.start,
-              children: [
-                pw.Text(
-                  "•   ",
-                  style: pw.TextStyle(
-                    fontSize: baseFontSize,
-                    fontWeight: pw.FontWeight.bold,
-                  ),
-                ),
-                pw.Expanded(child: lineWidget),
-              ],
-            ),
-          );
-        } else if (listAttr == 'ordered') {
-          final prefix = "$orderedListCounter.   ";
-          orderedListCounter++;
-          lineWidget = pw.Padding(
-            padding: const pw.EdgeInsets.only(left: 12),
-            child: pw.Row(
-              crossAxisAlignment: pw.CrossAxisAlignment.start,
-              children: [
-                pw.Text(
-                  prefix,
-                  style: pw.TextStyle(
-                    fontSize: baseFontSize,
-                    fontWeight: pw.FontWeight.bold,
-                  ),
-                ),
-                pw.Expanded(child: lineWidget),
-              ],
-            ),
-          );
-        } else {
-          orderedListCounter = 1;
-        }
-
-        if (blockquote) {
-          lineWidget = pw.Container(
-            margin: const pw.EdgeInsets.symmetric(vertical: 4),
-            padding: const pw.EdgeInsets.only(
-              left: 12,
-              top: 4,
-              bottom: 4,
-              right: 8,
-            ),
-            decoration: const pw.BoxDecoration(
-              border: pw.Border(
-                left: pw.BorderSide(
-                  color: pdf_types.PdfColors.blueGrey400,
-                  width: 3,
-                ),
-              ),
-              color: pdf_types.PdfColor(0.96, 0.96, 0.98),
-            ),
-            child: lineWidget,
-          );
-        } else if (codeBlock) {
-          lineWidget = pw.Container(
-            width: double.infinity,
-            margin: const pw.EdgeInsets.symmetric(vertical: 3),
-            padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-            decoration: const pw.BoxDecoration(
-              color: pdf_types.PdfColor(0.94, 0.94, 0.96),
-              borderRadius: pw.BorderRadius.all(pw.Radius.circular(4)),
-            ),
-            child: lineWidget,
-          );
-        }
-
-        double spaceBefore = 0.0;
-        double spaceAfter = header != null ? 6.0 : 3.0;
-        final spaceBeforeVal = lineAttr?['spaceBefore'] as num?;
-        final spaceAfterVal = lineAttr?['spaceAfter'] as num?;
-        if (spaceBeforeVal != null) spaceBefore = spaceBeforeVal.toDouble();
-        if (spaceAfterVal != null) spaceAfter = spaceAfterVal.toDouble();
-
-        widgets.add(
-          pw.Padding(
-            padding: pw.EdgeInsets.only(top: spaceBefore, bottom: spaceAfter),
-            child: lineWidget,
-          ),
-        );
-      }
-    } catch (e) {
-      debugPrint("Error compiling delta to multipage pdf widgets: $e");
-    }
-
-    if (widgets.isEmpty) {
-      widgets.add(pw.Text(""));
-    }
-
-    return widgets;
-  }
-
-  List<_DeltaLine> _splitDeltaIntoLines(Delta delta) {
-    final List<_DeltaLine> lines = [];
-    List<Operation> currentOps = [];
-
-    for (var op in delta.toList()) {
-      if (op.data is String) {
-        final text = op.data as String;
-        if (text.contains('\n')) {
-          final parts = text.split('\n');
-          for (int i = 0; i < parts.length; i++) {
-            if (parts[i].isNotEmpty) {
-              currentOps.add(Operation.insert(parts[i], op.attributes));
-            }
-            if (i < parts.length - 1) {
-              lines.add(
-                _DeltaLine(
-                  ops: List.from(currentOps),
-                  attributes: op.attributes,
-                ),
-              );
-              currentOps.clear();
-            }
-          }
-        } else {
-          currentOps.add(op);
-        }
-      } else {
-        currentOps.add(op);
-      }
-    }
-
-    if (currentOps.isNotEmpty) {
-      lines.add(_DeltaLine(ops: List.from(currentOps), attributes: null));
-    }
-
-    return lines;
-  }
-
-  pw.Widget _buildPdfElementWidget(WriterElement el, double availableWidth) {
-    if (el.type == ElementType.image && el.imagePath != null) {
-      final imgBytes = File(el.imagePath!).readAsBytesSync();
-      final img = pw.MemoryImage(imgBytes);
-      final imageWidget = pw.Image(img, fit: pw.BoxFit.fill);
-
-      if (el.rotation != 0) {
-        return pw.Transform.rotate(
-          angle: el.rotation * 3.14159 / 180,
-          child: imageWidget,
-        );
-      }
-      return imageWidget;
-    } else if (el.type == ElementType.shape && el.shapeType != null) {
-      final fillColor = el.fillColorValue != null
-          ? pdf_types.PdfColor.fromInt(el.fillColorValue!)
-          : const pdf_types.PdfColor(0, 0, 0, 0);
-      final borderColor = el.borderColorValue != null
-          ? pdf_types.PdfColor.fromInt(el.borderColorValue!)
-          : pdf_types.PdfColors.black;
-
-      if (el.shapeType == ShapeType.rectangle) {
-        return pw.Container(
-          decoration: pw.BoxDecoration(
-            color: fillColor,
-            border: pw.Border.all(color: borderColor, width: el.borderWidth),
-          ),
-        );
-      } else {
-        return pw.Container(
-          decoration: pw.BoxDecoration(
-            color: fillColor,
-            shape: pw.BoxShape.circle,
-            border: pw.Border.all(color: borderColor, width: el.borderWidth),
-          ),
-        );
-      }
-    }
-    return pw.SizedBox();
-  }
-
-  // --- DIALOGS ---
 
   void _showImageLongPressPrompt(WriterElement el) {
     showModalBottomSheet(
@@ -1804,7 +935,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
 
   // --- SUB-WIDGET BUILDERS ---
 
-  Widget _buildElementOnCanvas(WriterElement el) {
+  Widget _buildElementOnCanvas(WriterElement el, double scale) {
     if (el.type == ElementType.image && el.imagePath != null) {
       final file = File(el.imagePath!);
       if (!file.existsSync()) {
@@ -1812,23 +943,21 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
       }
       return LayoutBuilder(
         builder: (context, constraints) {
+          final rect = WriterLayout.imageRect(
+            el,
+            constraints.maxWidth,
+            constraints.maxHeight,
+          );
           return Transform.rotate(
-            angle: el.rotation * 3.14159 / 180,
-            child: ClipRect(
-              child: Align(
-                alignment: Alignment(
-                  (el.cropLeft - el.cropRight),
-                  (el.cropTop - el.cropBottom),
+            angle: el.rotation * 3.141592653589793 / 180,
+            child: Stack(
+              clipBehavior: Clip.hardEdge,
+              children: [
+                Positioned.fromRect(
+                  rect: rect,
+                  child: Image.file(file, fit: BoxFit.cover),
                 ),
-                widthFactor: 1.0 - el.cropLeft - el.cropRight,
-                heightFactor: 1.0 - el.cropTop - el.cropBottom,
-                child: Image.file(
-                  file,
-                  fit: BoxFit.cover,
-                  width: double.infinity,
-                  height: double.infinity,
-                ),
-              ),
+              ],
             ),
           );
         },
@@ -1845,8 +974,9 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
         painter: ShapePainter(
           shapeType: el.shapeType!,
           fillColor: fillColor,
+          isFilled: fillColor.a > 0,
           borderColor: borderColor,
-          borderWidth: el.borderWidth,
+          borderWidth: el.borderWidth * scale,
         ),
         size: Size(el.width, el.height),
       );
@@ -2074,7 +1204,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
                               Row(
                                 children: [
                                   Expanded(
-                                    child: _MarginBoxAdjuster(
+                                    child: MarginBoxAdjuster(
                                       label: "Top",
                                       icon: Icons.vertical_align_top_rounded,
                                       valuePt: _marginTop ?? 36.0,
@@ -2091,7 +1221,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
                                   ),
                                   Gap(8.w),
                                   Expanded(
-                                    child: _MarginBoxAdjuster(
+                                    child: MarginBoxAdjuster(
                                       label: "Bottom",
                                       icon: Icons.vertical_align_bottom_rounded,
                                       valuePt: _marginBottom ?? 36.0,
@@ -2113,7 +1243,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
                               Row(
                                 children: [
                                   Expanded(
-                                    child: _MarginBoxAdjuster(
+                                    child: MarginBoxAdjuster(
                                       label: "Left",
                                       icon: Icons.align_horizontal_left_rounded,
                                       valuePt: _marginLeft ?? 36.0,
@@ -2130,7 +1260,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
                                   ),
                                   Gap(8.w),
                                   Expanded(
-                                    child: _MarginBoxAdjuster(
+                                    child: MarginBoxAdjuster(
                                       label: "Right",
                                       icon:
                                           Icons.align_horizontal_right_rounded,
@@ -2685,6 +1815,233 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
     );
   }
 
+  Widget _buildPaper(bool isPaperDark) {
+    final theme = Theme.of(context);
+    final defaultTextColor = isPaperDark
+        ? const Color(0xFFF9FAFB)
+        : const Color(0xFF111827);
+    final secondaryTextColor = isPaperDark
+        ? Colors.grey.shade400
+        : Colors.grey.shade600;
+
+    final overlays = _document.overlays;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final layout = _layout;
+        final scale = box.maxWidth / layout.width;
+        var sheets = 1;
+        for (final element in overlays) {
+          final page = layout.pageOf(element.y);
+          if (page >= sheets) sheets = page + 1;
+        }
+        // The text and the overlays share one scroll origin.
+        return SingleChildScrollView(
+          controller: _paperScroll,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: sheets * layout.height * scale,
+            ),
+            child: Stack(
+              key: _paperKey,
+              children: [
+                SizedBox(
+                  width: double.infinity,
+                  child: QuillEditor.basic(
+                    controller: _quillController,
+                    focusNode: _editorFocusNode,
+                    config: QuillEditorConfig(
+                      padding: EdgeInsets.fromLTRB(
+                        (_marginLeft ?? 36) * scale,
+                        (_marginTop ?? 36) * scale,
+                        (_marginRight ?? 36) * scale,
+                        (_marginBottom ?? 36) * scale,
+                      ),
+                      autoFocus: true,
+                      expands: false,
+                      scrollable: false,
+                      customStyles: DefaultStyles(
+                        paragraph: DefaultTextBlockStyle(
+                          GoogleFonts.inter(
+                            fontSize: 13.sp,
+                            color: defaultTextColor,
+                            height: 1.5,
+                          ),
+                          const HorizontalSpacing(0, 0),
+                          const VerticalSpacing(0, 0),
+                          const VerticalSpacing(0, 0),
+                          null,
+                        ),
+                        h1: DefaultTextBlockStyle(
+                          GoogleFonts.outfit(
+                            fontSize: 24.sp,
+                            fontWeight: FontWeight.bold,
+                            color: defaultTextColor,
+                            height: 1.3,
+                          ),
+                          const HorizontalSpacing(0, 0),
+                          const VerticalSpacing(8, 4),
+                          const VerticalSpacing(0, 0),
+                          null,
+                        ),
+                        h2: DefaultTextBlockStyle(
+                          GoogleFonts.outfit(
+                            fontSize: 20.sp,
+                            fontWeight: FontWeight.bold,
+                            color: defaultTextColor,
+                            height: 1.3,
+                          ),
+                          const HorizontalSpacing(0, 0),
+                          const VerticalSpacing(6, 3),
+                          const VerticalSpacing(0, 0),
+                          null,
+                        ),
+                        h3: DefaultTextBlockStyle(
+                          GoogleFonts.outfit(
+                            fontSize: 16.sp,
+                            fontWeight: FontWeight.w600,
+                            color: defaultTextColor,
+                            height: 1.3,
+                          ),
+                          const HorizontalSpacing(0, 0),
+                          const VerticalSpacing(4, 2),
+                          const VerticalSpacing(0, 0),
+                          null,
+                        ),
+                        lists: DefaultListBlockStyle(
+                          GoogleFonts.inter(
+                            fontSize: 13.sp,
+                            color: defaultTextColor,
+                            height: 1.5,
+                          ),
+                          const HorizontalSpacing(0, 0),
+                          const VerticalSpacing(2, 2),
+                          const VerticalSpacing(0, 0),
+                          null,
+                          null,
+                        ),
+                        quote: DefaultTextBlockStyle(
+                          GoogleFonts.inter(
+                            fontSize: 13.sp,
+                            fontStyle: FontStyle.italic,
+                            color: secondaryTextColor,
+                            height: 1.5,
+                          ),
+                          const HorizontalSpacing(12, 12),
+                          const VerticalSpacing(6, 6),
+                          const VerticalSpacing(0, 0),
+                          BoxDecoration(
+                            border: Border(
+                              left: BorderSide(
+                                color: theme.colorScheme.primary,
+                                width: 3.w,
+                              ),
+                            ),
+                          ),
+                        ),
+                        code: DefaultTextBlockStyle(
+                          GoogleFonts.jetBrainsMono(
+                            fontSize: 12.sp,
+                            color: defaultTextColor,
+                          ),
+                          const HorizontalSpacing(6, 6),
+                          const VerticalSpacing(4, 4),
+                          const VerticalSpacing(0, 0),
+                          BoxDecoration(
+                            color: isPaperDark
+                                ? Colors.white.withValues(alpha: 0.08)
+                                : Colors.black.withValues(alpha: 0.05),
+                            borderRadius: allradius(4.r),
+                          ),
+                        ),
+                      ),
+                      embedBuilders: [
+                        LocalImageEmbedBuilder(),
+                        ShapeEmbedBuilder(),
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 2. Positioned Layout for Overlays (Images / Shapes)
+                ...overlays.map((el) {
+                  final isSel = el.id == _selectedElementId;
+                  final frame = layout.bounds(el);
+                  return ResizeDragWrapper(
+                    key: ValueKey(el.id),
+                    x: frame.left * scale,
+                    y: frame.top * scale,
+                    width: frame.width * scale,
+                    height: frame.height * scale,
+                    isSelected: isSel,
+                    onTap: () {
+                      setState(() {
+                        _selectedElementId = el.id;
+                      });
+                    },
+                    onDoubleTap: () {},
+                    onLongPress: () {
+                      if (el.type == ElementType.image) {
+                        _showImageLongPressPrompt(el);
+                      } else {
+                        setState(() {
+                          _selectedElementId = el.id;
+                        });
+                      }
+                    },
+                    onRectChanged: (newRect) {
+                      final next = layout.fit(
+                        Rect.fromLTWH(
+                          newRect.left / scale,
+                          newRect.top / scale,
+                          newRect.width / scale,
+                          newRect.height / scale,
+                        ),
+                      );
+                      _updateElement(
+                        el.copyWith(
+                          x: next.left,
+                          y: next.top,
+                          width: next.width,
+                          height: next.height,
+                        ),
+                      );
+                    },
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _buildElementOnCanvas(el, scale),
+                        if (isSel)
+                          Positioned(
+                            top: 2,
+                            right: 2,
+                            child: Container(
+                              padding: EdgeInsets.all(2.r),
+                              decoration: const BoxDecoration(
+                                color: Colors.redAccent,
+                                shape: BoxShape.circle,
+                              ),
+                              child: GestureDetector(
+                                onTap: () => _deleteElement(el.id),
+                                child: Icon(
+                                  Icons.close,
+                                  size: 12.sp,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -2693,13 +2050,6 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
 
     final effectivePaperColor = _writingBgColor ?? _pageColor ?? Colors.white;
     final isPaperDark = effectivePaperColor.computeLuminance() < 0.5;
-    final defaultTextColor = isPaperDark
-        ? const Color(0xFFF9FAFB)
-        : const Color(0xFF111827);
-    final secondaryTextColor = isPaperDark
-        ? Colors.grey.shade400
-        : Colors.grey.shade600;
-
     // Selected element
     WriterElement? selectedEl;
     if (_selectedElementId != null) {
@@ -2924,203 +2274,7 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
                                   _editorFocusNode.requestFocus();
                                 }
                               },
-                              child: Stack(
-                                children: [
-                                  // 1. Fluid Scrollable Quill Text Editor
-                                  Positioned.fill(
-                                    child: QuillEditor.basic(
-                                      controller: _quillController,
-                                      focusNode: _editorFocusNode,
-                                      config: QuillEditorConfig(
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: 20.w,
-                                          vertical: 20.h,
-                                        ),
-                                        autoFocus: true,
-                                        expands: false,
-                                        scrollable: true,
-                                        customStyles: DefaultStyles(
-                                          paragraph: DefaultTextBlockStyle(
-                                            GoogleFonts.inter(
-                                              fontSize: 13.sp,
-                                              color: defaultTextColor,
-                                              height: 1.5,
-                                            ),
-                                            const HorizontalSpacing(0, 0),
-                                            const VerticalSpacing(0, 0),
-                                            const VerticalSpacing(0, 0),
-                                            null,
-                                          ),
-                                          h1: DefaultTextBlockStyle(
-                                            GoogleFonts.outfit(
-                                              fontSize: 24.sp,
-                                              fontWeight: FontWeight.bold,
-                                              color: defaultTextColor,
-                                              height: 1.3,
-                                            ),
-                                            const HorizontalSpacing(0, 0),
-                                            const VerticalSpacing(8, 4),
-                                            const VerticalSpacing(0, 0),
-                                            null,
-                                          ),
-                                          h2: DefaultTextBlockStyle(
-                                            GoogleFonts.outfit(
-                                              fontSize: 20.sp,
-                                              fontWeight: FontWeight.bold,
-                                              color: defaultTextColor,
-                                              height: 1.3,
-                                            ),
-                                            const HorizontalSpacing(0, 0),
-                                            const VerticalSpacing(6, 3),
-                                            const VerticalSpacing(0, 0),
-                                            null,
-                                          ),
-                                          h3: DefaultTextBlockStyle(
-                                            GoogleFonts.outfit(
-                                              fontSize: 16.sp,
-                                              fontWeight: FontWeight.w600,
-                                              color: defaultTextColor,
-                                              height: 1.3,
-                                            ),
-                                            const HorizontalSpacing(0, 0),
-                                            const VerticalSpacing(4, 2),
-                                            const VerticalSpacing(0, 0),
-                                            null,
-                                          ),
-                                          lists: DefaultListBlockStyle(
-                                            GoogleFonts.inter(
-                                              fontSize: 13.sp,
-                                              color: defaultTextColor,
-                                              height: 1.5,
-                                            ),
-                                            const HorizontalSpacing(0, 0),
-                                            const VerticalSpacing(2, 2),
-                                            const VerticalSpacing(0, 0),
-                                            null,
-                                            null,
-                                          ),
-                                          quote: DefaultTextBlockStyle(
-                                            GoogleFonts.inter(
-                                              fontSize: 13.sp,
-                                              fontStyle: FontStyle.italic,
-                                              color: secondaryTextColor,
-                                              height: 1.5,
-                                            ),
-                                            const HorizontalSpacing(12, 12),
-                                            const VerticalSpacing(6, 6),
-                                            const VerticalSpacing(0, 0),
-                                            BoxDecoration(
-                                              border: Border(
-                                                left: BorderSide(
-                                                  color:
-                                                      theme.colorScheme.primary,
-                                                  width: 3.w,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          code: DefaultTextBlockStyle(
-                                            GoogleFonts.jetBrainsMono(
-                                              fontSize: 12.sp,
-                                              color: defaultTextColor,
-                                            ),
-                                            const HorizontalSpacing(6, 6),
-                                            const VerticalSpacing(4, 4),
-                                            const VerticalSpacing(0, 0),
-                                            BoxDecoration(
-                                              color: isPaperDark
-                                                  ? Colors.white.withValues(
-                                                      alpha: 0.08,
-                                                    )
-                                                  : Colors.black.withValues(
-                                                      alpha: 0.05,
-                                                    ),
-                                              borderRadius:
-                                                  allradius(4.r),
-                                            ),
-                                          ),
-                                        ),
-                                        embedBuilders: [
-                                          LocalImageEmbedBuilder(),
-                                          ShapeEmbedBuilder(),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-
-                                  // 2. Positioned Layout for Overlays (Images / Shapes)
-                                  ...overlays.map((el) {
-                                    final isSel = el.id == _selectedElementId;
-                                    return ResizeDragWrapper(
-                                      x: el.x,
-                                      y: el.y,
-                                      width: el.width,
-                                      height: el.height,
-                                      isSelected: isSel,
-                                      onTap: () {
-                                        setState(() {
-                                          _selectedElementId = el.id;
-                                        });
-                                      },
-                                      onDoubleTap: () {},
-                                      onLongPress: () {
-                                        if (el.type == ElementType.image) {
-                                          _showImageLongPressPrompt(el);
-                                        } else {
-                                          setState(() {
-                                            _selectedElementId = el.id;
-                                          });
-                                        }
-                                      },
-                                      onRectChanged: (newRect) {
-                                        final newX = newRect.left.clamp(
-                                          0.0,
-                                          720.w - newRect.width,
-                                        );
-                                        final newY = newRect.top.clamp(
-                                          0.0,
-                                          2000.0,
-                                        );
-                                        _updateElement(
-                                          el.copyWith(
-                                            x: newX,
-                                            y: newY,
-                                            width: newRect.width,
-                                            height: newRect.height,
-                                          ),
-                                        );
-                                      },
-                                      child: Stack(
-                                        fit: StackFit.expand,
-                                        children: [
-                                          _buildElementOnCanvas(el),
-                                          if (isSel)
-                                            Positioned(
-                                              top: 2,
-                                              right: 2,
-                                              child: Container(
-                                                padding: EdgeInsets.all(2.r),
-                                                decoration: const BoxDecoration(
-                                                  color: Colors.redAccent,
-                                                  shape: BoxShape.circle,
-                                                ),
-                                                child: GestureDetector(
-                                                  onTap: () =>
-                                                      _deleteElement(el.id),
-                                                  child: Icon(
-                                                    Icons.close,
-                                                    size: 12.sp,
-                                                    color: Colors.white,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    );
-                                  }),
-                                ],
-                              ),
+                              child: _buildPaper(isPaperDark),
                             ),
                           ),
                         ),
@@ -3467,401 +2621,6 @@ class _PdfWriterPageState extends State<PdfWriterPage> {
           ],
         ),
       ],
-    );
-  }
-}
-
-class _DeltaLine {
-  final List<Operation> ops;
-  final Map<String, dynamic>? attributes;
-  _DeltaLine({required this.ops, this.attributes});
-}
-
-class MarginGuidePainter extends CustomPainter {
-  final bool isDark;
-  final Color? guideColor;
-
-  MarginGuidePainter({required this.isDark, this.guideColor});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final color =
-        guideColor ??
-        (isDark
-            ? Colors.white.withValues(alpha: 0.18)
-            : const Color(0xFF6366F1).withValues(alpha: 0.22));
-
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = 1.0
-      ..style = PaintingStyle.stroke;
-
-    // 1. Subtle dashed border around printable margin area
-    const dashWidth = 4.0;
-    const dashSpace = 4.0;
-
-    // Top border
-    double startX = 0;
-    while (startX < size.width) {
-      canvas.drawLine(
-        Offset(startX, 0),
-        Offset(
-          startX + dashWidth > size.width ? size.width : startX + dashWidth,
-          0,
-        ),
-        paint,
-      );
-      startX += dashWidth + dashSpace;
-    }
-
-    // Bottom border
-    startX = 0;
-    while (startX < size.width) {
-      canvas.drawLine(
-        Offset(startX, size.height),
-        Offset(
-          startX + dashWidth > size.width ? size.width : startX + dashWidth,
-          size.height,
-        ),
-        paint,
-      );
-      startX += dashWidth + dashSpace;
-    }
-
-    // Left border
-    double startY = 0;
-    while (startY < size.height) {
-      canvas.drawLine(
-        Offset(0, startY),
-        Offset(
-          0,
-          startY + dashWidth > size.height ? size.height : startY + dashWidth,
-        ),
-        paint,
-      );
-      startY += dashWidth + dashSpace;
-    }
-
-    // Right border
-    startY = 0;
-    while (startY < size.height) {
-      canvas.drawLine(
-        Offset(size.width, startY),
-        Offset(
-          size.width,
-          startY + dashWidth > size.height ? size.height : startY + dashWidth,
-        ),
-        paint,
-      );
-      startY += dashWidth + dashSpace;
-    }
-
-    // 2. Solid L-shaped corner crop marks (8px length)
-    final cornerPaint = Paint()
-      ..color = isDark
-          ? Colors.white.withValues(alpha: 0.45)
-          : const Color(0xFF6366F1).withValues(alpha: 0.55)
-      ..strokeWidth = 1.5
-      ..style = PaintingStyle.stroke;
-
-    const cornerLength = 8.0;
-
-    // Top-Left corner
-    canvas.drawLine(
-      const Offset(0, 0),
-      const Offset(cornerLength, 0),
-      cornerPaint,
-    );
-    canvas.drawLine(
-      const Offset(0, 0),
-      const Offset(0, cornerLength),
-      cornerPaint,
-    );
-
-    // Top-Right corner
-    canvas.drawLine(
-      Offset(size.width, 0),
-      Offset(size.width - cornerLength, 0),
-      cornerPaint,
-    );
-    canvas.drawLine(
-      Offset(size.width, 0),
-      Offset(size.width, cornerLength),
-      cornerPaint,
-    );
-
-    // Bottom-Left corner
-    canvas.drawLine(
-      Offset(0, size.height),
-      Offset(cornerLength, size.height),
-      cornerPaint,
-    );
-    canvas.drawLine(
-      Offset(0, size.height),
-      Offset(0, size.height - cornerLength),
-      cornerPaint,
-    );
-
-    // Bottom-Right corner
-    canvas.drawLine(
-      Offset(size.width, size.height),
-      Offset(size.width - cornerLength, size.height),
-      cornerPaint,
-    );
-    canvas.drawLine(
-      Offset(size.width, size.height),
-      Offset(size.width, size.height - cornerLength),
-      cornerPaint,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant MarginGuidePainter oldDelegate) {
-    return oldDelegate.isDark != isDark || oldDelegate.guideColor != guideColor;
-  }
-}
-
-enum MarginUnit { pt, inch, cm }
-
-double _ptToUnit(double pt, MarginUnit unit) {
-  switch (unit) {
-    case MarginUnit.pt:
-      return pt;
-    case MarginUnit.inch:
-      return pt / 72.0;
-    case MarginUnit.cm:
-      return (pt / 72.0) * 2.54;
-  }
-}
-
-double _unitToPt(double val, MarginUnit unit) {
-  switch (unit) {
-    case MarginUnit.pt:
-      return val;
-    case MarginUnit.inch:
-      return val * 72.0;
-    case MarginUnit.cm:
-      return (val / 2.54) * 72.0;
-  }
-}
-
-double _getUnitStep(MarginUnit unit) {
-  switch (unit) {
-    case MarginUnit.pt:
-      return 1.0;
-    case MarginUnit.inch:
-      return 0.1;
-    case MarginUnit.cm:
-      return 0.25;
-  }
-}
-
-class _MarginBoxAdjuster extends StatefulWidget {
-  final String label;
-  final IconData icon;
-  final double valuePt;
-  final MarginUnit unit;
-  final bool isDark;
-  final ThemeData theme;
-  final ValueChanged<double> onPtChanged;
-
-  const _MarginBoxAdjuster({
-    required this.label,
-    required this.icon,
-    required this.valuePt,
-    required this.unit,
-    required this.isDark,
-    required this.theme,
-    required this.onPtChanged,
-  });
-
-  @override
-  State<_MarginBoxAdjuster> createState() => _MarginBoxAdjusterState();
-}
-
-class _MarginBoxAdjusterState extends State<_MarginBoxAdjuster> {
-  late TextEditingController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(
-      text: _formatValue(widget.valuePt, widget.unit),
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _MarginBoxAdjuster oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.valuePt != widget.valuePt || oldWidget.unit != widget.unit) {
-      final formatted = _formatValue(widget.valuePt, widget.unit);
-      if (_controller.text != formatted) {
-        _controller.text = formatted;
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  String _formatValue(double pt, MarginUnit unit) {
-    final val = _ptToUnit(pt, unit);
-    switch (unit) {
-      case MarginUnit.pt:
-        return val % 1 == 0 ? val.toInt().toString() : val.toStringAsFixed(1);
-      case MarginUnit.inch:
-      case MarginUnit.cm:
-        return val.toStringAsFixed(2);
-    }
-  }
-
-  void _step(int direction) {
-    final step = _getUnitStep(widget.unit);
-    final currentUnitVal = _ptToUnit(widget.valuePt, widget.unit);
-    final newUnitVal = (currentUnitVal + (direction * step)).clamp(
-      _ptToUnit(5.0, widget.unit),
-      _ptToUnit(150.0, widget.unit),
-    );
-    final newPt = _unitToPt(newUnitVal, widget.unit);
-    widget.onPtChanged(newPt);
-  }
-
-  void _onSubmitted(String text) {
-    final parsed = double.tryParse(text.trim());
-    if (parsed != null && parsed >= 0) {
-      final newPt = _unitToPt(parsed, widget.unit).clamp(5.0, 150.0);
-      widget.onPtChanged(newPt);
-    } else {
-      _controller.text = _formatValue(widget.valuePt, widget.unit);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final primary = widget.theme.colorScheme.primary;
-    final bg = widget.isDark ? const Color(0xFF2C2C2E) : Colors.grey.shade100;
-    final border = widget.isDark ? Colors.white12 : Colors.grey.shade300;
-
-    return Container(
-      padding: EdgeInsets.symmetric(horizontal: 6.w, vertical: 6.h),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: allradius(10.r),
-        border: Border.all(color: border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              Icon(widget.icon, size: 12.sp, color: primary),
-              Gap(3.w),
-              Expanded(
-                child: Text(
-                  widget.label,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.inter(
-                    fontSize: 9.5.sp,
-                    fontWeight: FontWeight.w600,
-                    color: widget.isDark ? Colors.white70 : Colors.black87,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          Gap(4.h),
-          Row(
-            children: [
-              // Value input text box
-              Expanded(
-                child: Container(
-                  height: 28.h,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: widget.isDark
-                        ? const Color(0xFF1E1E1E)
-                        : Colors.white,
-                    borderRadius: allradius(6.r),
-                    border: Border.all(color: border),
-                  ),
-                  child: TextField(
-                    controller: _controller,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.inter(
-                      fontSize: 10.5.sp,
-                      fontWeight: FontWeight.bold,
-                      color: widget.isDark ? Colors.white : Colors.black87,
-                    ),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      contentPadding: EdgeInsets.zero,
-                      border: InputBorder.none,
-                      suffixText: widget.unit.name,
-                      suffixStyle: TextStyle(
-                        fontSize: 8.sp,
-                        color: Colors.grey,
-                      ),
-                    ),
-                    onChanged: _onSubmitted,
-                    onSubmitted: _onSubmitted,
-                  ),
-                ),
-              ),
-              Gap(3.w),
-              // Arrow column (Up and Down arrows for +/- 1 adjustments)
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  InkWell(
-                    onTap: () => _step(1),
-                    borderRadius: allradius(4.r),
-                    child: Container(
-                      padding: EdgeInsets.all(2.r),
-                      decoration: BoxDecoration(
-                        color: widget.isDark
-                            ? Colors.white12
-                            : Colors.grey.shade200,
-                        borderRadius: allradius(4.r),
-                      ),
-                      child: Icon(
-                        Icons.keyboard_arrow_up_rounded,
-                        size: 11.sp,
-                        color: primary,
-                      ),
-                    ),
-                  ),
-                  Gap(2.h),
-                  InkWell(
-                    onTap: () => _step(-1),
-                    borderRadius: allradius(4.r),
-                    child: Container(
-                      padding: EdgeInsets.all(2.r),
-                      decoration: BoxDecoration(
-                        color: widget.isDark
-                            ? Colors.white12
-                            : Colors.grey.shade200,
-                        borderRadius: allradius(4.r),
-                      ),
-                      child: Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: 11.sp,
-                        color: primary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ],
-      ),
     );
   }
 }

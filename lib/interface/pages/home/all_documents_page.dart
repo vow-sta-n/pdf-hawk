@@ -6,6 +6,7 @@
  * You may obtain a copy of the License at https://polyformproject.org/licenses/noncommercial/1.0.0
  */
 
+import 'package:pdfhawk/logic/services/docx_import.dart';
 import 'package:community_material_icon/community_material_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -252,12 +253,13 @@ class _AllDocumentsPageState extends State<AllDocumentsPage> {
                 ),
                 title: const Text("Edit in PDF Hawk Writer"),
                 subtitle: const Text("Import as editable rich-text document"),
-                onTap: () {
+                onTap: () async {
                   Navigator.pop(ctx);
                   try {
-                    final deltaJson = PdfWriterPage.parseDocxToDeltaJson(
+                    final deltaJson = await DocxImport.read(
                       doc.file,
                     );
+                    if (!mounted) return;
                     Navigator.push(
                       context,
                       MaterialPageRoute(
@@ -1446,41 +1448,43 @@ class _AllDocumentsPageState extends State<AllDocumentsPage> {
                 Text(
                   _searchQuery.isNotEmpty
                       ? "Try searching for a different keyword or check your category filter."
-                      : "Make sure all-files storage permission is granted to allow scanning device storage.",
+                      : "Allow access to all files in shared storage to find documents across folders.",
                   textAlign: TextAlign.center,
                   style: GoogleFonts.instrumentSans(
                     fontSize: 13.sp,
                     color: Colors.grey.shade500,
                   ),
                 ),
-                Gap(16.h),
-                InkWell(
-                  onTap: () async {
-                    await FolderStorageService.ensureStoragePermission();
-                    await DeviceDocumentsService.scanDeviceDocuments(
-                      force: true,
-                    );
-                  },
-                  borderRadius: allradius(24.r),
-                  child: Container(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: 20.w,
-                      vertical: 10.h,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context).primaryColor,
-                      borderRadius: allradius(24.r),
-                    ),
-                    child: Text(
-                      "Grant Permission & Scan",
-                      style: GoogleFonts.outfit(
-                        fontSize: 13.sp,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
+                if (_searchQuery.isEmpty) ...[
+                  Gap(16.h),
+                  InkWell(
+                    onTap: () async {
+                      await FolderStorageService.ensureStoragePermission();
+                      await DeviceDocumentsService.scanDeviceDocuments(
+                        force: true,
+                      );
+                    },
+                    borderRadius: allradius(24.r),
+                    child: Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 20.w,
+                        vertical: 10.h,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).primaryColor,
+                        borderRadius: allradius(24.r),
+                      ),
+                      child: Text(
+                        "Allow Access & Scan",
+                        style: GoogleFonts.outfit(
+                          fontSize: 13.sp,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
                       ),
                     ),
                   ),
-                ),
+                ],
               ],
             ),
           ),

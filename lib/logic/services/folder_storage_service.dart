@@ -58,44 +58,29 @@ class FolderStorageService {
     return true;
   }
 
-  /// Request all-files / storage access permission on Android
-  static Future<bool> ensureStoragePermission() async {
-    if (!Platform.isAndroid) return true;
+  /// Only call from a user action that explains device-wide access.
+  static Future<bool> ensureStoragePermission() =>
+      _documentAccess(request: true);
 
+  static Future<bool> isStoragePermissionGranted() =>
+      _documentAccess(request: false);
+
+  static Future<bool> _documentAccess({required bool request}) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return true;
     try {
-      // 1. Android 11+ (API 30+) Manage External Storage
-      final manageStatus = await Permission.manageExternalStorage.status;
-      if (manageStatus.isGranted) return true;
-
-      final reqManage = await Permission.manageExternalStorage.request();
-      if (reqManage.isGranted) return true;
-
-      // 2. Standard storage permission (Android 10 and below)
-      final storageStatus = await Permission.storage.status;
-      if (storageStatus.isGranted) return true;
-
-      final reqStorage = await Permission.storage.request();
-      if (reqStorage.isGranted) return true;
-
-      // 3. Media permissions
-      await Permission.photos.request();
-      await Permission.videos.request();
-      await Permission.audio.request();
+      // permission_handler reports restricted when all-files access is not
+      // supported (Android 10 and earlier). Denial is not a legacy fallback.
+      final status = await Permission.manageExternalStorage.status;
+      final permission = status.isRestricted
+          ? Permission.storage
+          : Permission.manageExternalStorage;
+      final current = status.isRestricted ? await permission.status : status;
+      if (current.isGranted || !request) return current.isGranted;
+      return (await permission.request()).isGranted;
     } catch (e) {
-      debugPrint("FolderStorageService.ensureStoragePermission error: $e");
+      debugPrint('Could not check document access: $e');
+      return false;
     }
-
-    return await isStoragePermissionGranted();
-  }
-
-  /// Check whether storage permission is granted
-  static Future<bool> isStoragePermissionGranted() async {
-    if (!Platform.isAndroid) return true;
-    try {
-      if (await Permission.manageExternalStorage.isGranted) return true;
-      if (await Permission.storage.isGranted) return true;
-    } catch (_) {}
-    return false;
   }
 
   /// Scans and returns all user-facing document files in the given folder
@@ -104,67 +89,29 @@ class FolderStorageService {
     FolderModel folder, {
     bool recursive = true,
   }) async {
-    final List<File> result = [];
-    final Set<String> seenPaths = {};
-
-    final targetPath = folder.normalizedPath;
-
-    // 1. Try standard filesystem listing on normalized path
-    try {
-      var dir = Directory(targetPath);
-      if (!await dir.exists()) {
-        dir = Directory(folder.path);
-      }
-
-      if (await dir.exists()) {
-        final entities = await dir
-            .list(followLinks: false, recursive: false)
-            .toList();
-        for (var entity in entities) {
-          if (entity is File) {
-            if (isUserVisibleDocument(entity.path) && !seenPaths.contains(entity.path)) {
-              seenPaths.add(entity.path);
-              result.add(entity);
-            }
+    final files = <File>[];
+    var dir = Directory(folder.normalizedPath);
+    if (!await dir.exists()) dir = Directory(folder.path);
+    final pending = [dir];
+    while (pending.isNotEmpty) {
+      final current = pending.removeLast();
+      try {
+        await for (final entity in current.list(followLinks: false)) {
+          if (entity is File && isUserVisibleDocument(entity.path)) {
+            files.add(entity);
+          } else if (recursive &&
+              entity is Directory &&
+              !p.basename(entity.path).startsWith('.')) {
+            pending.add(entity);
           }
         }
-
-        // If direct listing had no files, search subfolders if recursive is enabled
-        if (result.isEmpty && recursive) {
-          final subEntities = await dir
-              .list(followLinks: false, recursive: true)
-              .toList();
-          for (var entity in subEntities) {
-            if (entity is File) {
-              if (isUserVisibleDocument(entity.path) && !seenPaths.contains(entity.path)) {
-                seenPaths.add(entity.path);
-                result.add(entity);
-              }
-            }
-          }
-        }
+      } on FileSystemException catch (e) {
+        debugPrint('Cannot list folder: $e');
       }
-    } catch (e) {
-      debugPrint("Directory listing failed: $e");
     }
-
-    return result;
+    return files;
   }
 
-  /// Synchronously or quickly get cached/direct file count
-  static int getFolderFileCount(FolderModel folder) {
-    try {
-      final targetPath = folder.normalizedPath;
-      var dir = Directory(targetPath);
-      if (!dir.existsSync()) {
-        dir = Directory(folder.path);
-      }
-      if (dir.existsSync()) {
-        final list = dir.listSync(followLinks: false, recursive: false);
-        final count = list.where((e) => e is File && isUserVisibleDocument(e.path)).length;
-        if (count > 0) return count;
-      }
-    } catch (_) {}
-    return folder.cachedFileCount ?? 0;
-  }
+  static Future<int> getFolderFileCount(FolderModel folder) async =>
+      (await getFolderFiles(folder)).length;
 }

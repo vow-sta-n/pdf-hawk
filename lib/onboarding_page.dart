@@ -18,7 +18,6 @@ import 'package:pdfhawk/interface/pages/home/home_page.dart';
 import 'package:pdfhawk/logic/services/folder_storage_service.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -87,33 +86,20 @@ class _OnboardingPageState extends State<OnboardingPage> {
   Future<void> _requestStoragePermission() async {
     try {
       final granted = await FolderStorageService.ensureStoragePermission();
-      if (Platform.isAndroid || Platform.isIOS) {
-        try {
-          await Permission.photos.request();
-          await PhotoManager.requestPermissionExtend();
-        } catch (_) {}
-      }
       if (mounted) {
         setState(() {
           _hasStoragePermission = granted;
         });
       }
       if (!granted && Platform.isAndroid) {
-        plainToast(msg: "Please grant All Files Access to manage PDFs");
+        plainToast(msg: "Device-wide browsing is off. You can still open individual PDFs.");
       }
     } catch (_) {}
     await _checkPermissionStatuses();
   }
 
-  Future<void> _requestAllPermissionsAndFinish() async {
-    // Trigger all remaining permission requests sequentially if needed
-    if (!_hasCameraPermission) {
-      await _requestCameraPermission();
-    }
-    if (!_hasStoragePermission) {
-      await _requestStoragePermission();
-    }
-
+  Future<void> _finishOnboarding() async {
+    // Continue without requesting capabilities the user left off.
     // Save completion flag in SharedPreferences
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('has_completed_onboarding', true);
@@ -122,7 +108,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
 
     if (widget.isReviewMode) {
       Navigator.pop(context);
-      plainToast(msg: "Permissions updated!");
+      plainToast(msg: "Settings saved");
     } else {
       Navigator.pushReplacement(
         context,
@@ -145,7 +131,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
         curve: Curves.easeInOutCubic,
       );
     } else {
-      _requestAllPermissionsAndFinish();
+      _finishOnboarding();
     }
   }
 
@@ -274,7 +260,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
               ),
               Gap(5),
               Text(
-                "Read, write, edit, scan, convert, split, and merge PDFs with total privacy. All processing runs directly on your device processor.",
+                "Read, edit, scan, convert, split, and merge PDFs on your device.",
                 textAlign: TextAlign.left,
                 style: GoogleFonts.instrumentSans(
                   fontSize: 12.sp,
@@ -327,7 +313,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                   _buildFeatureChip("✍️ Rich Text", isDark),
                   _buildFeatureChip("✏️ Handwriting", isDark),
                   _buildFeatureChip("🎨 Stylus & Shapes", isDark),
-                  _buildFeatureChip("🖋️ Signatures", isDark),
+                  _buildFeatureChip("🖋️ Highlighting", isDark),
                   _buildFeatureChip("🔒 .hawk Drafts", isDark),
                   _buildFeatureChip("🌓 Dark Mode", isDark),
                 ],
@@ -347,7 +333,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
               ),
               Gap(5),
               Text(
-                "Enjoy ultra-smooth PDF reading with dark mode inversion, or create brand-new documents with rich text, signatures, and custom watermarks.",
+                "Read PDFs in single or double-page view, highlight text, and create documents with formatted text and images.",
                 textAlign: TextAlign.left,
                 style: GoogleFonts.instrumentSans(
                   fontSize: 12.sp,
@@ -395,9 +381,9 @@ class _OnboardingPageState extends State<OnboardingPage> {
                 runSpacing: 5,
                 alignment: WrapAlignment.start,
                 children: [
-                  _buildFeatureChip("📐 Level Assist", isDark),
+                  _buildFeatureChip("📐 Crop & Rotate", isDark),
                   _buildFeatureChip("🖼️ Image to PDF", isDark),
-                  _buildFeatureChip("📑 PDF to Image", isDark),
+                  _buildFeatureChip("📑 Extract Text", isDark),
                   _buildFeatureChip("✂️ Split Pages", isDark),
                   _buildFeatureChip("🔗 Merge Multiple", isDark),
                   _buildFeatureChip("🔄 Reorder", isDark),
@@ -418,7 +404,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
               ),
               Gap(5),
               Text(
-                "Scan paper documents with real-time tilt assistance, convert gallery photos to PDFs, split multi-page documents, and merge multiple files in seconds.",
+                "Scan paper documents, crop and adjust images, or combine photos and PDF pages into a new document.",
                 textAlign: TextAlign.left,
                 style: GoogleFonts.instrumentSans(
                   fontSize: 12.sp,
@@ -463,7 +449,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      "Just one last step,\nSetup App Permissions",
+                      "Choose optional access",
                       textAlign: TextAlign.left,
                       style: GoogleFonts.alata(
                         color: isDark ? Colors.white : Colors.black87,
@@ -475,7 +461,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                     ),
                     Gap(5),
                     Text(
-                      "To enable all features, PDF Hawk requires the following permissions. Your files never leave this device.",
+                      "You can continue without granting access. Change these choices later in Settings.",
                       textAlign: TextAlign.left,
                       style: GoogleFonts.instrumentSans(
                         fontSize: 12.sp,
@@ -489,7 +475,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                     InkWell(
                       onTap: _openPrivacyPolicy,
                       child: Text(
-                        "Read Terms of Service & Privacy Policy ↗",
+                        "Read Privacy Policy ↗",
                         style: GoogleFonts.instrumentSans(
                           fontSize: 11.sp,
                           fontWeight: FontWeight.w700,
@@ -507,7 +493,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                     _buildPermissionActionCard(
                       title: "Camera Access",
                       description:
-                          "Required to capture and scan physical documents, notes, and receipts.",
+                          "Use the camera to scan paper documents.",
                       icon: Icons.camera_alt_outlined,
                       isGranted: _hasCameraPermission,
                       onGrant: _requestCameraPermission,
@@ -517,9 +503,9 @@ class _OnboardingPageState extends State<OnboardingPage> {
                     Gap(10.h),
                     // Permission Tile 2: Files & Storage Management
                     _buildPermissionActionCard(
-                      title: "Files & Storage Access",
+                      title: "Device-wide browsing",
                       description:
-                          "Required to open, organize, import photos, and save PDFs across your folders.",
+                          "Allow access to all files in shared storage to find and manage documents across folders.",
                       icon: Icons.folder_shared_outlined,
                       isGranted: _hasStoragePermission,
                       onGrant: _requestStoragePermission,

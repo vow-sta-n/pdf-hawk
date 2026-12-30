@@ -40,7 +40,16 @@ class DrawingPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     for (int i = 0; i < paths.length; i++) {
       final dp = paths[i];
-      _drawPath(canvas, dp.points, dp.color, dp.strokeWidth, dp.isHighlighter);
+      _drawPath(
+        canvas,
+        dp.points,
+        dp.color,
+        dp.isTextHighlight
+            ? dp.strokeWidth * (scaleX + scaleY) / 2
+            : dp.strokeWidth,
+        dp.isHighlighter,
+        flat: dp.isTextHighlight,
+      );
 
       // If this stroke is currently selected for moving, draw a subtle bounding box
       if (selectedPathIndex != null && selectedPathIndex == i) {
@@ -69,8 +78,9 @@ class DrawingPainter extends CustomPainter {
     List<Offset> pts,
     Color color,
     double strokeWidth,
-    bool isHighlighter,
-  ) {
+    bool isHighlighter, {
+    bool flat = false,
+  }) {
     if (pts.isEmpty) return;
 
     if (pts.length == 1) {
@@ -89,7 +99,7 @@ class DrawingPainter extends CustomPainter {
       ..color = isHighlighter ? color.withValues(alpha: 0.4) : color
       ..strokeWidth = strokeWidth
       ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
+      ..strokeCap = flat ? StrokeCap.butt : StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
 
     final path = Path();
@@ -123,13 +133,19 @@ class DrawingPainter extends CustomPainter {
     final boxPaint = Paint()
       ..color = royalblue.withValues(alpha: 0.25)
       ..style = PaintingStyle.fill;
-    canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(6)), boxPaint);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(6)),
+      boxPaint,
+    );
 
     final borderPaint = Paint()
       ..color = royalblue
       ..strokeWidth = 1.5
       ..style = PaintingStyle.stroke;
-    canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(6)), borderPaint);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(6)),
+      borderPaint,
+    );
   }
 
   void _drawEyedropperLoupe(Canvas canvas, Offset pos, Color color) {
@@ -161,8 +177,16 @@ class DrawingPainter extends CustomPainter {
       ..color = Colors.white.withValues(alpha: 0.9)
       ..strokeWidth = 1.5
       ..style = PaintingStyle.stroke;
-    canvas.drawLine(Offset(center.dx - 6, center.dy), Offset(center.dx + 6, center.dy), crosshairPaint);
-    canvas.drawLine(Offset(center.dx, center.dy - 6), Offset(center.dx, center.dy + 6), crosshairPaint);
+    canvas.drawLine(
+      Offset(center.dx - 6, center.dy),
+      Offset(center.dx + 6, center.dy),
+      crosshairPaint,
+    );
+    canvas.drawLine(
+      Offset(center.dx, center.dy - 6),
+      Offset(center.dx, center.dy + 6),
+      crosshairPaint,
+    );
   }
 
   @override

@@ -13,7 +13,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:pdfhawk/logic/services/scan_images.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:pdfhawk/data/res/theme.dart';
 import 'package:pdfhawk/data/res/utils.dart';
@@ -61,6 +61,12 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
     _capturedImages = List.from(widget.capturedImages);
     _sheetTabController = TabController(length: 2, vsync: this);
     _galleryScrollController.addListener(_onGalleryScroll);
+    _sheetTabController.addListener(_openGallery);
+  }
+
+  void _openGallery() {
+    if (_sheetTabController.index != 1) return;
+    _sheetTabController.removeListener(_openGallery);
     _initGalleryAlbums();
   }
 
@@ -104,14 +110,9 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
     try {
       final file = File(path);
       if (!file.existsSync()) return;
-      final bytes = await file.readAsBytes();
-      final fileName = "Scan_${DateTime.now().millisecondsSinceEpoch}.jpg";
-      await StorageService.saveExportedFile(
-        fileName: fileName,
-        bytes: bytes,
-        subFolder: "Scans",
-      );
-      _showSnackBar("Saved to PDFHawk/Scans/$fileName");
+      final dir = await StorageService.getPDFHawkDirectory(subFolder: 'Scans');
+      final saved = await ScanImages.copy(file, dir);
+      _showSnackBar("Saved to ${saved.path}");
     } catch (e) {
       _showSnackBar("Failed to save image: $e");
     }
@@ -200,7 +201,14 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
   Future<void> _initGalleryAlbums() async {
     setState(() => _isLoadingGallery = true);
     try {
-      final PermissionState ps = await PhotoManager.requestPermissionExtend();
+      final PermissionState ps = await PhotoManager.requestPermissionExtend(
+        requestOption: const PermissionRequestOption(
+          androidPermission: AndroidPermission(
+            type: RequestType.image,
+            mediaLocation: false,
+          ),
+        ),
+      );
       if (!ps.isAuth && !ps.hasAccess) {
         if (mounted) {
           setState(() {
@@ -436,27 +444,10 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
         allowMultiple: true,
       );
       if (result != null && result.paths.isNotEmpty) {
-        final appDir = await getApplicationDocumentsDirectory();
-        final scanDir = Directory("${appDir.path}/scans");
-        if (!scanDir.existsSync()) {
-          scanDir.createSync(recursive: true);
-        }
-
-        int added = 0;
-        for (final path in result.paths) {
-          if (path != null) {
-            final srcFile = File(path);
-            if (srcFile.existsSync()) {
-              final targetPath =
-                  "${scanDir.path}/scan_${DateTime.now().millisecondsSinceEpoch}_${_capturedImages.length + added}.jpg";
-              final saved = await srcFile.copy(targetPath);
-              if (!_capturedImages.contains(saved.path)) {
-                _capturedImages.add(saved.path);
-                added++;
-              }
-            }
-          }
-        }
+        final paths = await ScanImages.importPaths(result.paths);
+        if (!mounted) return;
+        _capturedImages.addAll(paths);
+        final added = paths.length;
         if (mounted) {
           setState(() {
             _sheetTabController.animateTo(0);
@@ -477,30 +468,16 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
     _showSnackBar("Adding ${selectedList.length} image(s)...");
 
     try {
-      final appDir = await getApplicationDocumentsDirectory();
-      final scanDir = Directory("${appDir.path}/scans");
-      if (!scanDir.existsSync()) {
-        scanDir.createSync(recursive: true);
-      }
-
-      int addedCount = 0;
-      for (int i = 0; i < selectedList.length; i++) {
-        final asset = selectedList[i];
-        final File? file = await asset.file ?? await asset.originFile;
-        if (file != null && file.existsSync()) {
-          final targetPath =
-              "${scanDir.path}/scan_${DateTime.now().millisecondsSinceEpoch}_${_capturedImages.length + i}.jpg";
-          final savedFile = await file.copy(targetPath);
-          if (!_capturedImages.contains(savedFile.path)) {
-            _capturedImages.add(savedFile.path);
-            addedCount++;
-          }
-        }
-      }
-
+      final paths = await ScanImages.importBatch([
+        for (final asset in selectedList)
+          () async => await asset.file ?? await asset.originFile,
+      ]);
+      if (!mounted) return;
+      _capturedImages.addAll(paths);
+      final addedCount = paths.length;
       if (mounted) {
         setState(() {
-          _selectedAssets.clear();
+          _selectedAssets.removeAll(selectedList);
           _sheetTabController.animateTo(0);
         });
         _notifyImagesChanged();
@@ -586,12 +563,16 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
             context,
             MaterialPageRoute(
               builder: (context) => ImageViewerPage(
-                imagePaths: _capturedImages,
+                // Page IDs stay stable across successive edits in this viewer.
+                items: [
+                  for (final (page, path) in _capturedImages.indexed)
+                    GalleryPreviewItem(id: page.toString(), filePath: path),
+                ],
                 initialIndex: index,
                 onImageEdited: (id, updatedPath) {
                   setState(() {
-                    final idx = _capturedImages.indexOf(id);
-                    if (idx != -1) {
+                    final idx = int.parse(id);
+                    if (idx < _capturedImages.length) {
                       _capturedImages[idx] = updatedPath;
                     }
                   });
@@ -1005,7 +986,7 @@ class _DocumentBoardBottomSheetState extends State<DocumentBoardBottomSheet>
               Tab(
                 text: _selectedAssets.isNotEmpty
                     ? "Gallery (${_selectedAssets.length} sel)"
-                    : "Gallery (${_albumAssets.length})",
+                    : "Gallery",
               ),
             ],
           ),

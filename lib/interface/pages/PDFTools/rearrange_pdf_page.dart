@@ -7,6 +7,8 @@
  */
 
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:pdfhawk/logic/services/pdf_save_service.dart';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:tutorial_coach_mark/tutorial_coach_mark.dart';
@@ -15,8 +17,7 @@ import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:pdf/pdf.dart' as pdf_types;
-import 'package:pdf/widgets.dart' as pw;
+import 'package:pdfhawk/logic/helpers/image_to_pdf_helper.dart';
 import 'package:pdfhawk/data/class/p_d_f_hawk_icons_icons.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/data/res/theme.dart';
@@ -53,10 +54,9 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
   final GlobalKey _keyExport = GlobalKey();
 
   PdfEditSession? _session;
+  File? _generatedPreview;
   bool _isLoading = true;
-  // ignore: unused_field
   bool _isSaving = false;
-  double _saveProgress = 0.0;
   String _statusText = "Loading PDF document...";
   int? _selectedPageIndex;
   final ScrollController _gridScrollController = ScrollController();
@@ -71,9 +71,24 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
   void dispose() {
     _gridScrollController.dispose();
     if (_session != null) {
-      PdfPageImageRenderer.closeDocument(_session!.originalFile.path);
+      _releaseSession(_session!);
     }
     super.dispose();
+  }
+
+  Future<void> _releaseSession(PdfEditSession session) async {
+    final paths = {
+      session.originalFile.path,
+      for (final page in session.pages) ?page.sourcePdfFile?.path,
+    };
+    for (final path in paths) {
+      await PdfPageImageRenderer.closeDocument(path);
+    }
+    try {
+      await _generatedPreview?.delete();
+    } on FileSystemException {
+      /* already evicted */
+    }
   }
 
   Future<void> _loadSession() async {
@@ -86,58 +101,29 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
         setState(() {
           _statusText = "Creating PDF from captured photos...";
         });
-        final pdf = pw.Document();
-        for (final path in widget.initialImagePaths!) {
-          final imgFile = File(path);
-          if (imgFile.existsSync()) {
-            final imageBytes = await imgFile.readAsBytes();
-            final image = pw.MemoryImage(imageBytes);
-            double width = pdf_types.PdfPageFormat.a4.width;
-            double height = pdf_types.PdfPageFormat.a4.height;
-            try {
-              final codec = await instantiateImageCodec(imageBytes);
-              final frame = await codec.getNextFrame();
-              width = frame.image.width.toDouble();
-              height = frame.image.height.toDouble();
-              frame.image.dispose();
-            } catch (_) {}
-
-            pdf.addPage(
-              pw.Page(
-                pageFormat: pdf_types.PdfPageFormat(
-                  width,
-                  height,
-                  marginLeft: 0,
-                  marginTop: 0,
-                  marginRight: 0,
-                  marginBottom: 0,
-                ),
-                margin: const pw.EdgeInsets.all(0),
-                build: (pw.Context context) {
-                  return pw.FullPage(
-                    ignoreMargins: true,
-                    child: pw.Image(image, fit: pw.BoxFit.fill),
-                  );
-                },
-              ),
-            );
-          }
-        }
-        final tempDir = await getTemporaryDirectory();
-        fileToLoad = File(
-          "${tempDir.path}/Scanned_${DateTime.now().millisecondsSinceEpoch}.pdf",
+        fileToLoad = await ImageToPdfHelper.compileImagesToTempPdf(
+          widget.initialImagePaths!,
         );
-        await fileToLoad.writeAsBytes(await pdf.save());
+        _generatedPreview = fileToLoad;
+        if (!mounted) {
+          await fileToLoad.delete();
+          return;
+        }
       } else {
         throw Exception("No PDF file or image paths provided.");
       }
 
       final session = await PdfHelper.startEditSession(fileToLoad);
+      if (!mounted) {
+        await _releaseSession(session);
+        return;
+      }
       setState(() {
         _session = session;
         _isLoading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _statusText = "Failed to load PDF: $e";
         _isLoading = false;
@@ -146,17 +132,26 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
   }
 
   // --- PAGE INSERTION & DELETION ---
+  Future<Size> _dimensions(String path) async {
+    final buffer = await ImmutableBuffer.fromFilePath(path);
+    try {
+      final descriptor = await ImageDescriptor.encoded(buffer);
+      try {
+        return Size(descriptor.width.toDouble(), descriptor.height.toDouble());
+      } finally {
+        descriptor.dispose();
+      }
+    } finally {
+      buffer.dispose();
+    }
+  }
+
   void _addBlankPage(int insertIndex) {
     if (_session == null) return;
     setState(() {
       _session!.pages.insert(
         insertIndex,
-        PdfPageModel(
-          originalPageIndex: _session!.pages.length + 1,
-          drawings: [],
-          width: 595.0,
-          height: 842.0,
-        ),
+        PdfPageModel(drawings: [], width: 595.0, height: 842.0),
       );
     });
   }
@@ -181,15 +176,12 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
         );
       }
 
-      final decodedImage = await decodeImageFromList(
-        await File(imagePath).readAsBytes(),
-      );
-
+      final decodedImage = await _dimensions(imagePath);
+      if (!mounted) return;
       setState(() {
         _session!.pages.insert(
           insertIndex,
           PdfPageModel(
-            originalPageIndex: _session!.pages.length + 1,
             newImageFilePath: imagePath,
             drawings: [],
             width: decodedImage.width.toDouble(),
@@ -319,13 +311,11 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
     if (result != null) {
       for (final file in result.files) {
         if (file.path != null) {
-          final decoded = await decodeImageFromList(
-            await File(file.path!).readAsBytes(),
-          );
+          final decoded = await _dimensions(file.path!);
+          if (!mounted) return;
           setState(() {
             _session!.pages.add(
               PdfPageModel(
-                originalPageIndex: _session!.pages.length + 1,
                 newImageFilePath: file.path!,
                 drawings: [],
                 width: decoded.width.toDouble(),
@@ -340,7 +330,8 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
 
   // 4. Export & Save PDF with Progress Bar & Completion Prompt
   Future<void> _exportAndSavePdf() async {
-    if (_session == null) return;
+    final session = _session;
+    if (session == null || _isSaving) return;
     final theme = Theme.of(context);
 
     final originalFileName =
@@ -364,7 +355,7 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              "Enter custom filename:",
+              "Reordering pages can remove forms, links and bookmarks from the exported copy. Choose a new filename.",
               style: GoogleFonts.instrumentSans(fontSize: 12.sp),
             ),
             SizedBox(height: 8.h),
@@ -395,108 +386,61 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
       ),
     );
 
-    if (shouldExport != true) return;
-
-    // Show Progress Bar Dialog
-    setState(() {
-      _isSaving = true;
-      _saveProgress = 0.1;
-    });
-
-    _showProgressDialog();
-
+    if (shouldExport != true || !mounted) return;
+    final name = nameController.text.trim();
+    final filename = name.toLowerCase().endsWith('.pdf') ? name : '$name.pdf';
+    _isSaving = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: Center(child: CircularProgressIndicator()),
+      ),
+    );
+    Uint8List? exported;
     try {
-      // Simulate stepped progress during assembly
-      for (double p = 0.2; p <= 0.8; p += 0.2) {
-        await Future.delayed(const Duration(milliseconds: 150));
-        if (mounted) setState(() => _saveProgress = p);
-      }
-
-      final filename = nameController.text.trim().endsWith(".pdf")
-          ? nameController.text.trim()
-          : "${nameController.text.trim()}.pdf";
-
-      final compiledFile = await PdfHelper.saveSession(
-        session: _session!,
-        safDirectoryUri: widget.safDirectoryUri,
-        outputName: filename,
-      );
-
-      final bytes = await compiledFile.readAsBytes();
-      final savePath = await FilePicker.platform.saveFile(
-        fileName: filename,
-        type: FileType.custom,
-        allowedExtensions: ['pdf'],
-        bytes: bytes,
-      );
-
-      File finalSavedFile = compiledFile;
-      if (savePath != null) {
-        finalSavedFile = File(savePath);
-        await finalSavedFile.writeAsBytes(bytes);
-      }
-
-      setState(() {
-        _saveProgress = 1.0;
-        _isSaving = false;
-      });
-
-      if (mounted) {
-        Navigator.pop(context); // Dismiss progress dialog
-        _showCompletionDialog(finalSavedFile);
+      final bytes = await PdfHelper.compileSessionBytes(session: session);
+      if (await PdfSaveService.saveAs(filename, bytes, session.pages.length)) {
+        exported = bytes;
       }
     } catch (e) {
-      setState(() => _isSaving = false);
       if (mounted) {
-        Navigator.pop(context); // Dismiss progress dialog
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text("Error exporting PDF: $e")));
       }
+    } finally {
+      _isSaving = false;
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+    }
+    if (mounted && exported != null) _showCompletionDialog(exported);
+  }
+
+  // Android's picker returns a guessed Downloads path. Preview exactly the
+  // exported bytes instead of opening or writing an unrelated file there.
+  Future<void> _previewExport(Uint8List bytes) async {
+    try {
+      final dir = await (await getTemporaryDirectory()).createTemp('preview-');
+      final file = await File('${dir.path}/export.pdf').writeAsBytes(bytes);
+      if (mounted) {
+        await Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (_) => PDFReaderPage(pdfFile: file)),
+        );
+      }
+      await file.delete();
+      await dir.delete();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not open preview: $e')));
+      }
     }
   }
 
-  void _showProgressDialog() {
-    final theme = Theme.of(context);
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        backgroundColor: theme.colorScheme.surface,
-        shape: RoundedRectangleBorder(borderRadius: allradius(20.r)),
-        content: Padding(
-          padding: EdgeInsets.symmetric(vertical: 16.h),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              CircularProgressIndicator(
-                value: _saveProgress > 0 ? _saveProgress : null,
-                color: theme.colorScheme.primary,
-              ),
-              SizedBox(height: 20.h),
-              Text(
-                "Saving & Exporting PDF...",
-                style: GoogleFonts.outfit(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16.sp,
-                ),
-              ),
-              SizedBox(height: 8.h),
-              Text(
-                "${(_saveProgress * 100).toInt()}% completed",
-                style: GoogleFonts.instrumentSans(
-                  fontSize: 12.sp,
-                  color: Colors.grey,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _showCompletionDialog(File savedFile) {
+  void _showCompletionDialog(Uint8List bytes) {
     final theme = Theme.of(context);
 
     showDialog(
@@ -531,12 +475,7 @@ class _ReArrangePDFPageState extends State<ReArrangePDFPage> {
             label: const Text("View in Reader"),
             onPressed: () {
               Navigator.pop(context);
-              Navigator.pushReplacement(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => PDFReaderPage(pdfFile: savedFile),
-                ),
-              );
+              _previewExport(bytes);
             },
           ),
           ElevatedButton.icon(

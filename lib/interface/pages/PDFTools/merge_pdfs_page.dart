@@ -22,6 +22,14 @@ import 'package:flutter_reorderable_grid_view/widgets/widgets.dart';
 import 'package:pdfhawk/interface/globals/tutorial_card_widget.dart';
 import 'package:tutorial_coach_mark/tutorial_coach_mark.dart';
 
+List<File> selectedMergeFiles(FilePickerResult selection) {
+  if (selection.paths.any((path) => path == null || path.isEmpty)) {
+    plainToast(msg: 'Could not open all selected PDFs. Please select them again.');
+    return [];
+  }
+  return selection.paths.map((path) => File(path!)).toList();
+}
+
 class MergePdfsPage extends StatefulWidget {
   final List<File> initialPdfFiles;
   final String? safDirectoryUri;
@@ -90,10 +98,8 @@ class _MergePdfsPageState extends State<MergePdfsPage> {
       allowMultiple: true,
     );
 
-    if (result != null && result.paths.isNotEmpty) {
-      final newFiles = result.paths
-          .whereType<String>()
-          .map((p) => File(p))
+    if (result != null && result.paths.isNotEmpty && mounted) {
+      final newFiles = selectedMergeFiles(result)
           .where((f) => !_files.any((existing) => existing.path == f.path))
           .toList();
 
@@ -111,10 +117,8 @@ class _MergePdfsPageState extends State<MergePdfsPage> {
       allowMultiple: true,
     );
 
-    if (result != null && result.paths.isNotEmpty) {
-      final newFiles = result.paths
-          .whereType<String>()
-          .map((p) => File(p))
+    if (result != null && result.paths.isNotEmpty && mounted) {
+      final newFiles = selectedMergeFiles(result)
           .where((f) => !_files.any((existing) => existing.path == f.path))
           .toList();
 
@@ -643,6 +647,11 @@ class _MergePdfsPageState extends State<MergePdfsPage> {
                         ),
                       ),
               ),
+              if (_files.length >= 2)
+                const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Text('The merged copy may omit forms, links and bookmarks. Original files are kept.'),
+                ),
               // Bottom Bar with "Merge PDFs" Action Button
               Container(
                 padding: EdgeInsets.symmetric(horizontal: 24.w, vertical: 16.h),

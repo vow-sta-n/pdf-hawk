@@ -9,6 +9,10 @@
 // ignore_for_file: implementation_imports
 
 import 'dart:async';
+import 'dart:math' as math;
+import 'package:pdfhawk/interface/globals/reader_viewport.dart';
+import 'package:pdfhawk/logic/services/reader_session.dart';
+import 'package:pdfhawk/interface/dialogs/reader_page_grid.dart';
 import 'dart:io';
 import 'package:community_material_icon/community_material_icon.dart';
 import 'package:flutter/material.dart';
@@ -21,7 +25,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:saf/src/storage_access_framework/api.dart';
+import 'package:pdfhawk/logic/services/pdf_save_service.dart';
 import 'package:tutorial_coach_mark/tutorial_coach_mark.dart';
 import 'package:pdfhawk/interface/globals/tutorial_card_widget.dart';
 import 'package:pdfhawk/interface/pages/PDFTools/images_editor_page.dart';
@@ -49,14 +53,13 @@ class PDFReaderPage extends StatefulWidget {
 }
 
 class _PDFReaderPageState extends State<PDFReaderPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   PageDisplayLayout _displayLayout = PageDisplayLayout.single;
   String _statusText = "Loading PDF file...";
   EditorTool _activeTool = EditorTool.view;
   Axis _scrollDirection = Axis.vertical;
   Color _selectedColor = royalblue;
-  late PageController _pageController;
-  late ScrollController _verticalScrollController;
+  int _jumpRevision = 0;
   late TransformationController _transformationController;
   late AnimationController _zoomAnimationController;
   Animation<Matrix4>? _zoomAnimation;
@@ -73,14 +76,13 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   DrawingPath? _selectedAnnotation;
   EditorOverlayItem? _selectedOverlayItem;
   int _currentPageIndex = 0;
-  PdfEditSession? _session;
+  ReaderSession? _reader;
+  PdfEditSession? get _session => _reader?.document;
   bool _isLoading = true;
   bool _isSaving = false;
+  bool _canOverwrite = false;
   double _strokeWidth = 4.0;
   int _renderVersion = 0;
-  final Map<int, List<DrawingPath>> _drawingRedoHistory = {};
-  final Map<int, List<EditorOverlayItem>> _overlayRedoHistory = {};
-
   bool _isLeftPanelMinimized = false;
   bool _isRightPanelMinimized = false;
   final GlobalKey _keyLeftPanelEye = GlobalKey();
@@ -91,8 +93,7 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   @override
   void initState() {
     super.initState();
-    _pageController = PageController(initialPage: _currentPageIndex);
-    _verticalScrollController = ScrollController();
+    WidgetsBinding.instance.addObserver(this);
     _transformationController = TransformationController();
     _zoomAnimationController =
         AnimationController(
@@ -107,14 +108,19 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   }
 
   @override
+  void didHaveMemoryPressure() {
+    PdfPageImageRenderer.trimMemory();
+    PdfHelper.clearTextLinesCache();
+  }
+
+  @override
   void dispose() {
-    PdfPageImageRenderer.closeDocument(widget.pdfFile.path);
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_releaseReader(_session?.originalFile, snapshot: _canOverwrite));
     PdfPageImageRenderer.clearMemoryCache();
     PdfHelper.clearTextLinesCache();
     _zoomDebounceTimer?.cancel();
     _zoomAnimationController.dispose();
-    _pageController.dispose();
-    _verticalScrollController.dispose();
     _transformationController.dispose();
     super.dispose();
   }
@@ -183,8 +189,6 @@ class _PDFReaderPageState extends State<PDFReaderPage>
       _isAppBarVisible = true;
       _transformationController.value = Matrix4.identity();
       _isPageZoomed = false;
-      _pageController.dispose();
-      _pageController = PageController(initialPage: _currentPageIndex);
     });
   }
 
@@ -198,23 +202,7 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   }
 
   void _updateUnsavedChangesState() {
-    if (_session == null) {
-      if (_hasUnsavedChanges) {
-        setState(() {
-          _hasUnsavedChanges = false;
-        });
-      }
-      return;
-    }
-
-    bool hasAnyEdits = false;
-    for (final page in _session!.pages) {
-      if (page.drawings.isNotEmpty || page.overlays.isNotEmpty) {
-        hasAnyEdits = true;
-        break;
-      }
-    }
-
+    final hasAnyEdits = _reader?.hasEdits ?? false;
     if (_hasUnsavedChanges != hasAnyEdits) {
       setState(() {
         _hasUnsavedChanges = hasAnyEdits;
@@ -236,19 +224,16 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   }
 
   Future<void> _sharePdf() async {
+    final reader = _reader;
+    if (reader == null || _isSaving) return;
+    setState(() => _isSaving = true);
     try {
-      if (!widget.pdfFile.existsSync()) {
-        plainToast(msg: "PDF file does not exist.");
-        return;
-      }
-      await SharePlus.instance.share(
-        ShareParams(
-          files: [XFile(widget.pdfFile.path)],
-          text: p.basename(widget.pdfFile.path),
-        ),
-      );
+      final snapshot = await reader.prepareShare();
+      if (mounted) await SharePlus.instance.share(snapshot);
     } catch (e) {
-      plainToast(msg: "Error sharing PDF: $e");
+      if (mounted) plainToast(msg: "Error sharing PDF: $e");
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
     }
   }
 
@@ -264,17 +249,21 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   void _onDeleteAnnotation(PdfPageModel pageModel, DrawingPath annotation) {
     HapticFeedback.mediumImpact();
     setState(() {
-      pageModel.drawings.remove(annotation);
+      _reader!.remove(pageModel, annotation);
       _selectedAnnotation = null;
     });
     _updateUnsavedChangesState();
     plainToast(msg: "Annotation deleted");
   }
 
-  void _onUpdateAnnotationColor(DrawingPath annotation, Color newColor) {
+  void _onUpdateAnnotationColor(
+    PdfPageModel page,
+    DrawingPath annotation,
+    Color newColor,
+  ) {
     HapticFeedback.selectionClick();
     setState(() {
-      annotation.color = newColor;
+      _reader!.recolor(page, annotation, newColor);
     });
     _updateUnsavedChangesState();
   }
@@ -284,96 +273,35 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   }
 
   void _undoAnnotation(PdfPageModel pageModel) {
-    bool undone = false;
-    if (pageModel.drawings.isNotEmpty) {
-      final removed = pageModel.drawings.removeLast();
-      _drawingRedoHistory.putIfAbsent(_currentPageIndex, () => []).add(removed);
-      undone = true;
-    } else if (pageModel.overlays.isNotEmpty) {
-      final removed = pageModel.overlays.removeLast();
-      _overlayRedoHistory.putIfAbsent(_currentPageIndex, () => []).add(removed);
-      undone = true;
-    }
-
-    if (undone) {
-      setState(() {
-        _selectedAnnotation = null;
-      });
-      _updateUnsavedChangesState();
-      plainToast(msg: "Undone");
-    } else {
-      plainToast(msg: "Nothing to undo");
-    }
+    _finishHistoryChange(_reader!.undo(pageModel), 'Undone', 'Nothing to undo');
   }
 
   void _redoAnnotation(PdfPageModel pageModel) {
-    bool redone = false;
-    final pageRedoDrawings = _drawingRedoHistory[_currentPageIndex];
-    final pageRedoOverlays = _overlayRedoHistory[_currentPageIndex];
-
-    if (pageRedoDrawings != null && pageRedoDrawings.isNotEmpty) {
-      final restored = pageRedoDrawings.removeLast();
-      pageModel.drawings.add(restored);
-      redone = true;
-    } else if (pageRedoOverlays != null && pageRedoOverlays.isNotEmpty) {
-      final restored = pageRedoOverlays.removeLast();
-      pageModel.overlays.add(restored);
-      redone = true;
-    }
-
-    if (redone) {
-      setState(() {});
-      _updateUnsavedChangesState();
-      plainToast(msg: "Redone");
-    } else {
-      plainToast(msg: "Nothing to redo");
-    }
+    _finishHistoryChange(_reader!.redo(pageModel), 'Redone', 'Nothing to redo');
   }
 
-  void _deleteSelectedAnnotation(PdfPageModel pageModel) {
-    if (_selectedOverlayItem != null &&
-        pageModel.overlays.contains(_selectedOverlayItem)) {
+  void _finishHistoryChange(bool changed, String success, String empty) {
+    if (changed) {
       setState(() {
-        pageModel.overlays.remove(_selectedOverlayItem);
-        _overlayRedoHistory
-            .putIfAbsent(_currentPageIndex, () => [])
-            .add(_selectedOverlayItem!);
+        _selectedAnnotation = null;
         _selectedOverlayItem = null;
       });
       _updateUnsavedChangesState();
-      plainToast(msg: "Element deleted");
-    } else if (_selectedAnnotation != null &&
-        pageModel.drawings.contains(_selectedAnnotation)) {
-      setState(() {
-        pageModel.drawings.remove(_selectedAnnotation);
-        _drawingRedoHistory
-            .putIfAbsent(_currentPageIndex, () => [])
-            .add(_selectedAnnotation!);
-        _selectedAnnotation = null;
-      });
-      _updateUnsavedChangesState();
-      plainToast(msg: "Annotation deleted");
-    } else if (pageModel.overlays.isNotEmpty) {
-      setState(() {
-        final removed = pageModel.overlays.removeLast();
-        _overlayRedoHistory
-            .putIfAbsent(_currentPageIndex, () => [])
-            .add(removed);
-      });
-      _updateUnsavedChangesState();
-      plainToast(msg: "Element deleted");
-    } else if (pageModel.drawings.isNotEmpty) {
-      setState(() {
-        final removed = pageModel.drawings.removeLast();
-        _drawingRedoHistory
-            .putIfAbsent(_currentPageIndex, () => [])
-            .add(removed);
-      });
-      _updateUnsavedChangesState();
-      plainToast(msg: "Drawing deleted");
-    } else {
-      plainToast(msg: "No element selected");
     }
+    plainToast(msg: changed ? success : empty);
+  }
+
+  void _deleteSelectedAnnotation(PdfPageModel pageModel) {
+    final item = pageModel.overlays.contains(_selectedOverlayItem)
+        ? _selectedOverlayItem
+        : pageModel.drawings.contains(_selectedAnnotation)
+        ? _selectedAnnotation
+        : null;
+    _finishHistoryChange(
+      _reader!.remove(pageModel, item),
+      'Element deleted',
+      'No element selected',
+    );
   }
 
   void _clearAllAnnotations(PdfPageModel pageModel) {
@@ -382,12 +310,30 @@ class _PDFReaderPageState extends State<PDFReaderPage>
       return;
     }
     setState(() {
-      pageModel.drawings.clear();
-      pageModel.overlays.clear();
+      _reader!.clear(pageModel);
+      _selectedOverlayItem = null;
       _selectedAnnotation = null;
     });
     _updateUnsavedChangesState();
     plainToast(msg: "Page cleared");
+  }
+
+  Future<void> _releaseReader(File? file, {required bool snapshot}) async {
+    if (file == null) return;
+    try {
+      await PdfPageImageRenderer.closeDocument(file.path);
+    } catch (error) {
+      debugPrint('Could not close PDF: $error');
+    } finally {
+      if (snapshot) {
+        try {
+          await file.delete();
+          await file.parent.delete();
+        } on FileSystemException {
+          /* cache evicted */
+        }
+      }
+    }
   }
 
   Future<void> _initSession() async {
@@ -395,27 +341,53 @@ class _PDFReaderPageState extends State<PDFReaderPage>
       _isLoading = true;
       _statusText = "Analyzing and rendering pages...";
     });
+    File? pending;
+    var canOverwrite = false;
     try {
-      await PdfPageImageRenderer.closeDocument(widget.pdfFile.path);
+      await _releaseReader(_session?.originalFile, snapshot: _canOverwrite);
+      _reader = null;
+      if (!mounted) return;
       PdfPageImageRenderer.clearMemoryCache();
-      final session = await PdfHelper.startEditSession(widget.pdfFile);
+      final source = widget.pdfFile;
+      canOverwrite = await PdfSaveService.canOverwrite(
+        source,
+        safDirectoryUri: widget.safDirectoryUri,
+      );
+      var file = source;
+      if (canOverwrite) {
+        try {
+          file = await PdfSaveService.snapshot(source);
+        } on FileSystemException {
+          canOverwrite = false;
+          if (mounted) {
+            plainToast(
+              msg: "Could not make a working copy. Use Save As for this PDF.",
+            );
+          }
+        }
+      }
+      pending = file;
+      final session = await PdfHelper.startEditSession(file);
+      if (!mounted) return;
+      pending = null;
       setState(() {
-        _session = session;
+        _canOverwrite = canOverwrite;
+        _reader = ReaderSession(session);
         _isLoading = false;
       });
 
       // Prioritize Page 1 for instant display without CPU starvation
       if (session.pages.isNotEmpty) {
         PdfPageImageRenderer.renderPageBytes(
-          pdfPath: widget.pdfFile.path,
+          pdfPath: file.path,
           pageNumber: 1,
           scale: 2.0,
         );
         if (session.pages.length > 1) {
           Future.delayed(const Duration(milliseconds: 150), () {
-            if (mounted) {
+            if (mounted && identical(_session, session)) {
               PdfPageImageRenderer.renderPageBytes(
-                pdfPath: widget.pdfFile.path,
+                pdfPath: file.path,
                 pageNumber: 2,
                 scale: 2.0,
               );
@@ -430,11 +402,16 @@ class _PDFReaderPageState extends State<PDFReaderPage>
         context,
       ).showSnackBar(SnackBar(content: Text("Error loading PDF: $e")));
       Navigator.of(context).pop();
+    } finally {
+      if (pending != null) {
+        await _releaseReader(pending, snapshot: canOverwrite);
+      }
     }
   }
 
   Future<void> _promptSavePdf() async {
-    if (_session == null) return;
+    if (_session == null || _isSaving) return;
+    if (!_canOverwrite) return _saveAsNew();
 
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
@@ -557,117 +534,59 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   }
 
   Future<void> _saveAndOverwrite() async {
-    if (_session == null) return;
-    setState(() {
-      _isSaving = true;
-    });
-
+    final session = _session;
+    if (session == null || _isSaving) return;
+    if (!_canOverwrite) return _saveAsNew();
+    setState(() => _isSaving = true);
     try {
-      // 1. Close open document handle & clear RAM cache so native file lock is released
+      await PdfSaveService.checkRevision(widget.pdfFile, session.originalFile);
+      final bytes = await PdfHelper.compileSessionBytes(session: session);
       await PdfPageImageRenderer.closeDocument(widget.pdfFile.path);
+      await PdfSaveService.overwrite(
+        widget.pdfFile,
+        bytes,
+        session.pages.length,
+        openedCopy: session.originalFile,
+      );
       PdfPageImageRenderer.clearMemoryCache();
-
-      // 2. Compile modified session into raw PDF bytes
-      final docBytes = await PdfHelper.compileSessionBytes(session: _session!);
-
-      // 3. Overwrite the original file bytes directly in-place and flush to disk
-      await widget.pdfFile.writeAsBytes(docBytes, flush: true);
-
-      // 4. Write back to Storage Access Framework (SAF) folder if available on Android
-      if (widget.safDirectoryUri != null) {
-        try {
-          final treeUri = Uri.parse(
-            makeUriString(path: widget.safDirectoryUri!, isTreeUri: true),
-          );
-          final fileName = widget.pdfFile.path.split('/').last;
-          await createFileAsBytes(
-            treeUri,
-            mimeType: 'application/pdf',
-            displayName: fileName,
-            content: docBytes,
-          );
-        } catch (safError) {
-          debugPrint("SAF writeback error on overwrite: $safError");
-        }
-      }
-
-      // 5. Ensure handle and cache remain clean after writing
-      await PdfPageImageRenderer.closeDocument(widget.pdfFile.path);
-      PdfPageImageRenderer.clearMemoryCache();
-
-      // 6. Re-initialize edit session from newly saved file so state is 100% fresh
-      final freshSession = await PdfHelper.startEditSession(widget.pdfFile);
-
+      PdfHelper.clearTextLinesCache();
+      if (!mounted) return;
+      // The edits are baked into the new file. Never re-apply them on retry
+      // if opening the replacement fails.
       setState(() {
-        _session = freshSession;
         _hasUnsavedChanges = false;
-        _drawingRedoHistory.clear();
-        _overlayRedoHistory.clear();
+        _selectedAnnotation = null;
+        _selectedOverlayItem = null;
+
         _renderVersion++;
       });
-
-      if (!mounted) return;
-      plainToast(msg: "Document saved and overwritten successfully!");
+      plainToast(msg: "Document saved.");
+      await _initSession();
     } catch (e) {
-      if (!mounted) return;
-      plainToast(msg: "Failed to overwrite PDF: $e. Try Save As.");
+      if (mounted) plainToast(msg: "Failed to overwrite PDF: $e. Try Save As.");
     } finally {
-      setState(() {
-        _isSaving = false;
-      });
+      if (mounted) setState(() => _isSaving = false);
     }
   }
 
   Future<void> _saveAsNew() async {
-    if (_session == null) return;
-    setState(() {
-      _isSaving = true;
-    });
-
+    final session = _session;
+    if (session == null || _isSaving) return;
+    setState(() => _isSaving = true);
     try {
-      final compiledFile = await PdfHelper.saveSession(
-        session: _session!,
-        safDirectoryUri: widget.safDirectoryUri,
+      final bytes = await PdfHelper.compileSessionBytes(session: session);
+      final saved = await PdfSaveService.saveAs(
+        'edited_${p.basenameWithoutExtension(widget.pdfFile.path)}.pdf',
+        bytes,
+        session.pages.length,
       );
-
-      final originalName = widget.pdfFile.path.split('/').last;
-      final newName = "edited_${originalName.replaceAll('.pdf', '')}.pdf";
-      final bytes = await compiledFile.readAsBytes();
-
-      final savePath = await FilePicker.platform.saveFile(
-        fileName: newName,
-        type: FileType.custom,
-        allowedExtensions: ['pdf'],
-        bytes: bytes,
-      );
-
-      if (savePath != null) {
-        if (!Platform.isAndroid && !Platform.isIOS) {
-          final newFile = File(savePath);
-          await newFile.writeAsBytes(bytes);
-        }
-
-        setState(() {
-          _hasUnsavedChanges = false;
-        });
-
-        if (!mounted) return;
-        plainToast(msg: "PDF saved as copy successfully!");
-      } else {
-        setState(() {
-          _hasUnsavedChanges = false;
-        });
-        if (!mounted) return;
-        plainToast(msg: "PDF exported to ${compiledFile.path.split('/').last}");
-      }
+      if (!mounted || !saved) return;
+      setState(() => _hasUnsavedChanges = false);
+      plainToast(msg: "PDF saved as a copy.");
     } catch (e) {
-      if (!mounted) return;
-      debugPrint("Failed to save PDF: $e");
-      plainToast(msg: "Failed to save PDF: $e");
+      if (mounted) plainToast(msg: "Failed to save PDF: $e");
     } finally {
-      setState(() {
-        _isSaving = false;
-      });
+      if (mounted) setState(() => _isSaving = false);
     }
   }
 
@@ -678,322 +597,31 @@ class _PDFReaderPageState extends State<PDFReaderPage>
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (context) => ExtractTextBottomSheet(
-        pdfFile: widget.pdfFile,
+        pdfFile: _session!.originalFile,
         currentPageIndex: _currentPageIndex,
         totalPages: pageCount,
       ),
     );
   }
 
-  void _showPageGridSelectionDialog() {
-    final pageCount = _session?.pages.length ?? 0;
-    if (pageCount == 0) return;
-
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    final searchController = TextEditingController();
-
-    showDialog(
+  Future<void> _showPageGridSelectionDialog() async {
+    final session = _session;
+    if (session == null || session.pages.isEmpty) return;
+    final index = await showDialog<int>(
       context: context,
-      builder: (context) {
-        String searchQuery = "";
-
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final query = searchQuery.trim().toLowerCase();
-            final matchingIndices = List.generate(pageCount, (i) => i).where((
-              index,
-            ) {
-              if (query.isEmpty) return true;
-              final pageNumStr = "${index + 1}";
-              final pageLabel = "page ${index + 1}";
-              return pageNumStr == query ||
-                  pageNumStr.contains(query) ||
-                  pageLabel.contains(query);
-            }).toList();
-
-            return AlertDialog(
-              backgroundColor: theme.colorScheme.surface,
-              contentPadding: EdgeInsets.fromLTRB(12.w, 10.h, 12.w, 16.h),
-              titlePadding: EdgeInsets.symmetric(
-                horizontal: 14.w,
-                vertical: 12.h,
-              ),
-              shape: RoundedRectangleBorder(borderRadius: allradius(16.r)),
-              title: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    "Go To Page",
-                    style: GoogleFonts.outfit(
-                      color: theme.colorScheme.onSurface,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 18.sp,
-                    ),
-                  ),
-                  InkWell(
-                    borderRadius: allradius(12.r),
-                    onTap: () => Navigator.of(context).pop(),
-                    child: Padding(
-                      padding: EdgeInsets.all(4.r),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 20.r,
-                        color: isDark ? Colors.white60 : Colors.black54,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              content: SizedBox(
-                width: getWidth(context),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    // Realtime Search Bar
-                    TextField(
-                      controller: searchController,
-                      style: GoogleFonts.instrumentSans(
-                        fontSize: 14.sp,
-                        color: theme.colorScheme.onSurface,
-                      ),
-                      onChanged: (value) {
-                        setDialogState(() {
-                          searchQuery = value;
-                        });
-                      },
-                      decoration: InputDecoration(
-                        hintText: "Search page number...",
-                        hintStyle: GoogleFonts.instrumentSans(
-                          fontSize: 13.sp,
-                          color: isDark ? Colors.white38 : Colors.black38,
-                        ),
-                        prefixIcon: Icon(
-                          Icons.search_rounded,
-                          size: 20.r,
-                          color: isDark ? Colors.white60 : Colors.black54,
-                        ),
-                        suffixIcon: searchQuery.isNotEmpty
-                            ? IconButton(
-                                icon: Icon(
-                                  Icons.clear_rounded,
-                                  size: 18.r,
-                                  color: isDark
-                                      ? Colors.white60
-                                      : Colors.black54,
-                                ),
-                                onPressed: () {
-                                  searchController.clear();
-                                  setDialogState(() {
-                                    searchQuery = "";
-                                  });
-                                },
-                              )
-                            : null,
-                        contentPadding: EdgeInsets.symmetric(
-                          vertical: 10.h,
-                          horizontal: 12.w,
-                        ),
-                        filled: true,
-                        fillColor: isDark
-                            ? Colors.white.withValues(alpha: 0.08)
-                            : Colors.grey.shade100,
-                        border: OutlineInputBorder(
-                          borderRadius: allradius(12.r),
-                          borderSide: BorderSide.none,
-                        ),
-                      ),
-                    ),
-                    SizedBox(height: 12.h),
-
-                    // Filtered Pages Grid
-                    Flexible(
-                      child: Container(
-                        constraints: BoxConstraints(
-                          maxHeight: getHeight(context) * 0.55,
-                        ),
-                        child: matchingIndices.isEmpty
-                            ? Padding(
-                                padding: EdgeInsets.symmetric(vertical: 24.h),
-                                child: Center(
-                                  child: Text(
-                                    "No page matching '$searchQuery'",
-                                    style: GoogleFonts.instrumentSans(
-                                      color: isDark
-                                          ? Colors.white60
-                                          : Colors.black54,
-                                      fontSize: 13.sp,
-                                    ),
-                                  ),
-                                ),
-                              )
-                            : SingleChildScrollView(
-                                child: Wrap(
-                                  spacing: 10.w,
-                                  runSpacing: 10.h,
-                                  alignment: WrapAlignment.spaceEvenly,
-                                  children: matchingIndices.map((index) {
-                                    final pageModel = _session!.pages[index];
-                                    final isSelected =
-                                        index == _currentPageIndex;
-                                    return InkWell(
-                                      onTap: () {
-                                        Navigator.of(context).pop();
-                                        setState(() {
-                                          _currentPageIndex = index;
-                                          _isPageZoomed = false;
-                                        });
-                                        if (_scrollDirection == Axis.vertical) {
-                                          if (_verticalScrollController
-                                              .hasClients) {
-                                            final isDouble =
-                                                _displayLayout ==
-                                                PageDisplayLayout.doublePage;
-                                            final targetIdx = isDouble
-                                                ? (index / 2).floor()
-                                                : index;
-                                            final estimatedHeight =
-                                                (getHeight(context) * 0.8) +
-                                                10.h;
-                                            _verticalScrollController.jumpTo(
-                                              (targetIdx * estimatedHeight)
-                                                  .clamp(
-                                                    0.0,
-                                                    _verticalScrollController
-                                                        .position
-                                                        .maxScrollExtent,
-                                                  ),
-                                            );
-                                          }
-                                        } else {
-                                          if (_pageController.hasClients) {
-                                            final isDouble =
-                                                _displayLayout ==
-                                                PageDisplayLayout.doublePage;
-                                            _pageController.jumpToPage(
-                                              isDouble
-                                                  ? (index / 2).floor()
-                                                  : index,
-                                            );
-                                          }
-                                        }
-                                      },
-                                      borderRadius: allradius(10.r),
-                                      child: Container(
-                                        width: 75.w,
-                                        padding: EdgeInsets.all(6.r),
-                                        decoration: BoxDecoration(
-                                          color: isSelected
-                                              ? theme.colorScheme.primary
-                                                    .withValues(alpha: 0.15)
-                                              : (isDark
-                                                    ? Colors.white.withValues(
-                                                        alpha: 0.05,
-                                                      )
-                                                    : Colors.grey.shade100),
-                                          borderRadius: allradius(10.r),
-                                          border: Border.all(
-                                            color: isSelected
-                                                ? theme.colorScheme.primary
-                                                : (isDark
-                                                      ? Colors.white12
-                                                      : Colors.black12),
-                                            width: isSelected ? 2 : 1,
-                                          ),
-                                        ),
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Container(
-                                              height: 90.h,
-                                              width: double.infinity,
-                                              decoration: BoxDecoration(
-                                                borderRadius: allradius(6.r),
-                                                color: Colors.white10,
-                                              ),
-                                              child: ClipRRect(
-                                                borderRadius: allradius(6.r),
-                                                child: _buildThumbnailImage(
-                                                  pageModel,
-                                                ),
-                                              ),
-                                            ),
-                                            SizedBox(height: 6.h),
-                                            Text(
-                                              "Page ${index + 1}",
-                                              style: GoogleFonts.outfit(
-                                                fontSize: 11.sp,
-                                                fontWeight: isSelected
-                                                    ? FontWeight.bold
-                                                    : FontWeight.w500,
-                                                color: isSelected
-                                                    ? theme.colorScheme.primary
-                                                    : (isDark
-                                                          ? Colors.white70
-                                                          : Colors.black87),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    );
-                                  }).toList(),
-                                ),
-                              ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  Widget _buildThumbnailImage(PdfPageModel page) {
-    if (page.newImageFilePath != null) {
-      return Image.file(
-        File(page.newImageFilePath!),
-        fit: BoxFit.contain,
-        errorBuilder: (context, error, stackTrace) =>
-            const Icon(Icons.broken_image_rounded),
-      );
-    } else if (page.cachedImagePath != null &&
-        File(page.cachedImagePath!).existsSync()) {
-      return Image.file(
-        File(page.cachedImagePath!),
-        fit: BoxFit.contain,
-        errorBuilder: (context, error, stackTrace) =>
-            const Icon(Icons.picture_as_pdf_rounded),
-      );
-    } else if (page.originalPageIndex != null) {
-      return PdfPageImageWidget(
-        key: ValueKey(
-          "${page.sourcePdfFile?.path ?? widget.pdfFile.path}_${page.originalPageIndex}_thumb_$_renderVersion",
-        ),
-        pdfFile: page.sourcePdfFile ?? widget.pdfFile,
-        pageNumber: page.originalPageIndex!,
-        fit: BoxFit.contain,
-        scale: 0.5,
+      builder: (_) => ReaderPageGrid(
+        document: session,
+        selected: _currentPageIndex,
         version: _renderVersion,
-      );
-    } else {
-      return Container(
-        color: Colors.white,
-        child: Center(
-          child: Text(
-            "Blank A4",
-            style: GoogleFonts.instrumentSans(
-              color: Colors.black54,
-              fontWeight: FontWeight.bold,
-              fontSize: 10.sp,
-            ),
-          ),
-        ),
-      );
-    }
+      ),
+    );
+    if (!mounted || index == null) return;
+    _transformationController.value = Matrix4.identity();
+    setState(() {
+      _jumpRevision++;
+      _currentPageIndex = index;
+      _isPageZoomed = false;
+    });
   }
 
   Future<bool?> _showUnsavedChangesDialog() async {
@@ -1071,9 +699,9 @@ class _PDFReaderPageState extends State<PDFReaderPage>
     final pageModel = pageCount > 0 ? _session!.pages[_currentPageIndex] : null;
 
     return PopScope(
-      canPop: !_hasUnsavedChanges,
+      canPop: !_hasUnsavedChanges && !_isSaving,
       onPopInvokedWithResult: (didPop, result) async {
-        if (didPop) return;
+        if (didPop || _isSaving) return;
         final shouldExit = await _showUnsavedChangesDialog();
         if (shouldExit == true && context.mounted) {
           Navigator.of(context).pop();
@@ -1097,6 +725,7 @@ class _PDFReaderPageState extends State<PDFReaderPage>
               leading: IconButton(
                 icon: const Icon(Icons.arrow_back),
                 onPressed: () async {
+                  if (_isSaving) return;
                   final nav = Navigator.of(context);
                   if (_hasUnsavedChanges) {
                     final shouldExit = await _showUnsavedChangesDialog();
@@ -1236,16 +865,17 @@ class _PDFReaderPageState extends State<PDFReaderPage>
                   },
                   itemBuilder: (context) => [
                     if (_hasUnsavedChanges) ...[
-                      PopupMenuItem<String>(
-                        value: 'save',
-                        child: Text(
-                          "Save",
-                          style: GoogleFonts.instrumentSans(
-                            fontWeight: FontWeight.bold,
-                            color: theme.colorScheme.primary,
+                      if (_canOverwrite)
+                        PopupMenuItem<String>(
+                          value: 'save',
+                          child: Text(
+                            "Save",
+                            style: GoogleFonts.instrumentSans(
+                              fontWeight: FontWeight.bold,
+                              color: theme.colorScheme.primary,
+                            ),
                           ),
                         ),
-                      ),
                       PopupMenuItem<String>(
                         value: 'save_as',
                         child: Text(
@@ -1411,133 +1041,54 @@ class _PDFReaderPageState extends State<PDFReaderPage>
                             }
                             _updateDynamicRenderScale();
                           },
-                          child: Builder(
-                            builder: (context) {
-                              final isDouble =
-                                  _displayLayout ==
-                                  PageDisplayLayout.doublePage;
-                              final totalItems = isDouble
-                                  ? (pageCount / 2).ceil()
-                                  : pageCount;
-
-                              if (_scrollDirection == Axis.vertical) {
-                                return ListView.separated(
-                                  controller: _verticalScrollController,
-                                  padding: EdgeInsets.only(
-                                    bottom: 140.h,
-                                    top:
-                                        MediaQuery.of(context).padding.top +
-                                        kToolbarHeight +
-                                        (_displayLayout ==
+                          child: ReaderViewport(
+                            key: ValueKey((
+                              _scrollDirection,
+                              _displayLayout,
+                              _jumpRevision,
+                              MediaQuery.sizeOf(context).width,
+                            )),
+                            pages: pageCount,
+                            selected: _currentPageIndex,
+                            spread:
+                                _displayLayout == PageDisplayLayout.doublePage,
+                            axis: _scrollDirection,
+                            locked:
+                                _isPinching ||
+                                (_scrollDirection == Axis.horizontal &&
+                                    _isPageZoomed) ||
+                                (_isAnnotatingMode &&
+                                    _activeTool != EditorTool.view),
+                            horizontalInset: 4.w,
+                            verticalInset: 2.h,
+                            gap: 10.w,
+                            // Stable row slots keep jumps and scrolling independent
+                            // of which page is selected. Each item fits its own page.
+                            pageAspect: 1 / math.sqrt2,
+                            padding: EdgeInsets.only(
+                              top:
+                                  MediaQuery.paddingOf(context).top +
+                                  kToolbarHeight +
+                                  (_scrollDirection == Axis.horizontal
+                                      ? 0
+                                      : (_displayLayout ==
                                                 PageDisplayLayout.doublePage
                                             ? 45.h
-                                            : 10.h),
-                                  ),
-                                  itemCount: totalItems,
-                                  physics:
-                                      (_isPinching ||
-                                          (_isAnnotatingMode &&
-                                              _activeTool != EditorTool.view))
-                                      ? const NeverScrollableScrollPhysics()
-                                      : const BouncingScrollPhysics(),
-                                  separatorBuilder: (context, index) =>
-                                      SizedBox(height: 0.h),
-                                  itemBuilder: (context, index) {
-                                    if (!isDouble) {
-                                      final currentPage =
-                                          _session!.pages[index];
-                                      return _buildSinglePageViewItem(
-                                        currentPage,
-                                        index,
-                                      );
-                                    } else {
-                                      final firstIdx = index * 2;
-                                      final secondIdx = firstIdx + 1;
-                                      return Row(
-                                        children: [
-                                          Expanded(
-                                            child: _buildSinglePageViewItem(
-                                              _session!.pages[firstIdx],
-                                              firstIdx,
-                                            ),
-                                          ),
-                                          SizedBox(width: 10.w),
-                                          if (secondIdx < pageCount)
-                                            Expanded(
-                                              child: _buildSinglePageViewItem(
-                                                _session!.pages[secondIdx],
-                                                secondIdx,
-                                              ),
-                                            )
-                                          else
-                                            const Spacer(),
-                                        ],
-                                      );
-                                    }
-                                  },
-                                );
-                              } else {
-                                return Padding(
-                                  padding: EdgeInsets.only(
-                                    top:
-                                        MediaQuery.of(context).padding.top +
-                                        kToolbarHeight,
-                                  ),
-                                  child: PageView.builder(
-                                    controller: _pageController,
-                                    scrollDirection: Axis.horizontal,
-                                    physics:
-                                        (_isPinching ||
-                                            _isPageZoomed ||
-                                            (_isAnnotatingMode &&
-                                                _activeTool != EditorTool.view))
-                                        ? const NeverScrollableScrollPhysics()
-                                        : const BouncingScrollPhysics(),
-                                    itemCount: totalItems,
-                                    onPageChanged: (index) {
-                                      setState(() {
-                                        _currentPageIndex = isDouble
-                                            ? (index * 2)
-                                            : index;
-                                        _isPageZoomed = false;
-                                      });
-                                    },
-                                    itemBuilder: (context, index) {
-                                      if (!isDouble) {
-                                        final currentPage =
-                                            _session!.pages[index];
-                                        return _buildSinglePageViewItem(
-                                          currentPage,
-                                          index,
-                                        );
-                                      } else {
-                                        final firstIdx = index * 2;
-                                        final secondIdx = firstIdx + 1;
-                                        return Row(
-                                          children: [
-                                            Expanded(
-                                              child: _buildSinglePageViewItem(
-                                                _session!.pages[firstIdx],
-                                                firstIdx,
-                                              ),
-                                            ),
-                                            SizedBox(width: 10.w),
-                                            if (secondIdx < pageCount)
-                                              Expanded(
-                                                child: _buildSinglePageViewItem(
-                                                  _session!.pages[secondIdx],
-                                                  secondIdx,
-                                                ),
-                                              )
-                                            else
-                                              const Spacer(),
-                                          ],
-                                        );
-                                      }
-                                    },
-                                  ),
-                                );
-                              }
+                                            : 10.h)),
+                              bottom: 140.h,
+                            ),
+                            pageBuilder: (_, index) => _buildSinglePageViewItem(
+                              _session!.pages[index],
+                              index,
+                            ),
+                            onChanged: (index) {
+                              if (index == _currentPageIndex) return;
+                              setState(() {
+                                _currentPageIndex = index;
+                                if (_scrollDirection == Axis.horizontal) {
+                                  _isPageZoomed = false;
+                                }
+                              });
                             },
                           ),
                         ),
@@ -1609,7 +1160,7 @@ class _PDFReaderPageState extends State<PDFReaderPage>
         ),
         pdfFile: pageModel.sourcePdfFile ?? widget.pdfFile,
         pageNumber: pageModel.originalPageIndex!,
-        fit: BoxFit.fill,
+        fit: BoxFit.contain,
         scale: _dynamicRenderScale,
         version: _renderVersion,
       );
@@ -1625,72 +1176,95 @@ class _PDFReaderPageState extends State<PDFReaderPage>
   }
 
   Widget _buildSinglePageViewItem(PdfPageModel currentPage, int index) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onTap: () {
-        if (_activeTool == EditorTool.view && !_isPageZoomed && !_isPinching) {
+    final reader = _reader!;
+    return Listener(
+      onPointerDown: (_) {
+        if (_currentPageIndex != index && _isAnnotatingMode) {
           setState(() {
-            _isAppBarVisible = !_isAppBarVisible;
+            _currentPageIndex = index;
+            _selectedAnnotation = null;
+            _selectedOverlayItem = null;
           });
         }
+        if (_activeTool == EditorTool.select ||
+            _activeTool == EditorTool.resize) {
+          reader.beginTransform(currentPage);
+        }
       },
-      onDoubleTapDown: (details) {
-        _doubleTapDetails = details;
-      },
-      onDoubleTap: _handleDoubleTap,
-      child: PdfPageViewItem(
-        pageModel: currentPage,
-        pageIndex: index,
-        currentPageIndex: _currentPageIndex,
-        transformationController: _transformationController,
-        activeTool: _activeTool,
-        selectedColor: _selectedColor,
-        strokeWidth: _strokeWidth,
-        currentPoints: _currentPoints,
-        onDrawingStarted: (pts) {
-          setState(() {
-            _currentPoints = pts;
-            _selectedAnnotation = null;
-          });
+      onPointerUp: (_) => reader.endTransform(currentPage),
+      onPointerCancel: (_) => reader.endTransform(currentPage),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: () {
+          if (_activeTool == EditorTool.view &&
+              !_isPageZoomed &&
+              !_isPinching) {
+            setState(() {
+              _isAppBarVisible = !_isAppBarVisible;
+            });
+          }
         },
-        onDrawingUpdated: (pts) {
-          setState(() {
-            _currentPoints = pts;
-          });
+        onDoubleTapDown: (details) {
+          _doubleTapDetails = details;
         },
-        onDrawingEnded: () {
-          setState(() {
-            _currentPoints = [];
-          });
-          _updateUnsavedChangesState();
-        },
-        fallbackPdfFile: widget.pdfFile,
-        onAddDrawing: (newDrawing) {
-          setState(() {
-            currentPage.drawings.add(newDrawing);
-          });
-          _updateUnsavedChangesState();
-        },
-        onOpenExtractText: _openExtractTextBottomSheet,
-        onLongPressAnnotation: () {},
-        onZoomChanged: (isZoomed) {
-          setState(() {
-            _isPageZoomed = isZoomed;
-          });
-        },
-        buildPageBackground: _buildPageBackground,
-        selectedAnnotation: _selectedAnnotation,
-        onSelectAnnotation: _onSelectAnnotation,
-        selectedOverlayItem: _selectedOverlayItem,
-        onSelectOverlayItem: (item) {
-          setState(() {
-            _selectedOverlayItem = item;
-            if (item != null) _selectedAnnotation = null;
-          });
-        },
-        onAnnotationMoved: _onAnnotationMoved,
-        onDeleteAnnotation: _onDeleteAnnotation,
-        onUpdateAnnotationColor: _onUpdateAnnotationColor,
+        onDoubleTap: _handleDoubleTap,
+        child: PdfPageViewItem(
+          key: ObjectKey(currentPage),
+          pageModel: currentPage,
+          pageIndex: index,
+          currentPageIndex: _currentPageIndex,
+          transformationController: _transformationController,
+          activeTool: _activeTool,
+          selectedColor: _selectedColor,
+          strokeWidth: _strokeWidth,
+          currentPoints: _currentPoints,
+          onDrawingStarted: (pts) {
+            setState(() {
+              _currentPoints = pts;
+              _selectedAnnotation = null;
+            });
+          },
+          onDrawingUpdated: (pts) {
+            setState(() {
+              _currentPoints = pts;
+            });
+          },
+          onDrawingEnded: () {
+            setState(() {
+              _currentPoints = [];
+            });
+            _updateUnsavedChangesState();
+          },
+          fallbackPdfFile: widget.pdfFile,
+          onAddDrawings: (paths) {
+            setState(() {
+              _currentPageIndex = index;
+              reader.addDrawings(currentPage, paths);
+            });
+            _updateUnsavedChangesState();
+          },
+          onOpenExtractText: _openExtractTextBottomSheet,
+          onLongPressAnnotation: () {},
+          onZoomChanged: (isZoomed) {
+            setState(() {
+              _isPageZoomed = isZoomed;
+            });
+          },
+          buildPageBackground: _buildPageBackground,
+          selectedAnnotation: _selectedAnnotation,
+          onSelectAnnotation: _onSelectAnnotation,
+          selectedOverlayItem: _selectedOverlayItem,
+          onSelectOverlayItem: (item) {
+            setState(() {
+              _selectedOverlayItem = item;
+              if (item != null) _selectedAnnotation = null;
+            });
+          },
+          onAnnotationMoved: _onAnnotationMoved,
+          onDeleteAnnotation: _onDeleteAnnotation,
+          onUpdateAnnotationColor: (path, color) =>
+              _onUpdateAnnotationColor(currentPage, path, color),
+        ),
       ),
     );
   }
@@ -2108,7 +1682,11 @@ class _PDFReaderPageState extends State<PDFReaderPage>
           imagePath: targetPath!,
           onSave: (updatedPath) {
             setState(() {
-              item.imagePath = updatedPath;
+              _reader!.replaceImage(
+                _session!.pages[_currentPageIndex],
+                item,
+                updatedPath,
+              );
               FileImage(File(updatedPath)).evict();
               imageCache.clear();
               imageCache.clearLiveImages();
@@ -2618,7 +2196,7 @@ class _PDFReaderPageState extends State<PDFReaderPage>
           height: 0.35,
         );
         setState(() {
-          pageModel.overlays.add(overlay);
+          _reader!.add(pageModel, overlay);
           _selectedOverlayItem = overlay;
           _selectedAnnotation = null;
           _activeTool = EditorTool.select;
@@ -3028,7 +2606,7 @@ class _PDFReaderPageState extends State<PDFReaderPage>
                               height: shapeSize,
                             );
                             setState(() {
-                              pageModel.overlays.add(overlay);
+                              _reader!.add(pageModel, overlay);
                               _selectedOverlayItem = overlay;
                               _selectedAnnotation = null;
                               _activeTool = EditorTool.select;

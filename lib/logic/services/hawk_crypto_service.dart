@@ -8,6 +8,8 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'package:pdfhawk/logic/services/writer_archive.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
@@ -64,15 +66,25 @@ class HawkCryptoService {
 
   /// Decrypts a .hawk File from storage
   static Future<Map<String, dynamic>> readHawkFile(File file) async {
-    final bytes = await file.readAsBytes();
-    final jsonStr = decryptHawkBytes(bytes);
-    return jsonDecode(jsonStr) as Map<String, dynamic>;
+    return Isolate.run(() async {
+      final bytes = await file.readAsBytes();
+      final jsonStr = decryptHawkBytes(bytes);
+      return jsonDecode(jsonStr) as Map<String, dynamic>;
+    });
   }
 
   /// Saves document JSON to a .hawk file in app storage or given folder
-  static Future<File> saveHawkFile(String docName, Map<String, dynamic> jsonMap, {String? folderPath}) async {
-    final sanitizedName = docName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-    final fileName = sanitizedName.endsWith('.hawk') ? sanitizedName : '$sanitizedName.hawk';
+  static Future<File> saveHawkFile(
+    String docName,
+    Map<String, dynamic> jsonMap, {
+    String? folderPath,
+  }) async {
+    final sanitizedName = docName
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+        .trim();
+    final fileName = sanitizedName.endsWith('.hawk')
+        ? sanitizedName
+        : '$sanitizedName.hawk';
 
     String targetDir;
     if (folderPath != null && folderPath.isNotEmpty) {
@@ -82,66 +94,43 @@ class HawkCryptoService {
       targetDir = hawkDir.path;
     }
 
-    final filePath = p.join(targetDir, fileName);
-    final file = File(filePath);
-
-    final jsonStr = jsonEncode(jsonMap);
-    final encrypted = encryptJson(jsonStr);
-
-    await file.writeAsBytes(encrypted, flush: true);
-    return file;
+    final packed = await WriterArchive.pack(jsonMap);
+    final bytes = await Isolate.run(() => encryptJson(jsonEncode(packed)));
+    return StorageService.saveExportedFile(
+      customDirectoryPath: targetDir,
+      fileName: fileName,
+      bytes: bytes,
+    );
   }
 
   /// Returns list of all saved .hawk files from HawkDocuments storage directory
   static Future<List<File>> getSavedHawkFiles() async {
-    try {
-      final List<File> files = [];
-
-      // 1. Primary effective HawkDocuments storage directory
-      final hawkDir = await StorageService.getEffectiveHawkSaveDirectory();
-      if (await hawkDir.exists()) {
-        final entities = await hawkDir.list().toList();
-        files.addAll(
-          entities.whereType<File>().where(
-            (f) => f.path.toLowerCase().endsWith('.hawk'),
-          ),
-        );
-      }
-
-      // 2. Default PDFHawk/HawkDocuments storage directory (if custom path is different)
-      final defaultHawkDir = await StorageService.getPDFHawkDirectory(subFolder: 'HawkDocuments');
-      if (defaultHawkDir.path != hawkDir.path && await defaultHawkDir.exists()) {
-        final defaultEntities = await defaultHawkDir.list().toList();
-        for (final entity in defaultEntities.whereType<File>()) {
-          if (entity.path.toLowerCase().endsWith('.hawk') &&
-              !files.any((f) => p.basename(f.path) == p.basename(entity.path))) {
-            files.add(entity);
+    final byPath = <String, File>{};
+    final folders = [
+      () => StorageService.getEffectiveHawkSaveDirectory(),
+      () => StorageService.getPDFHawkDirectory(subFolder: 'HawkDocuments'),
+      () async => Directory(
+        p.join(
+          (await getApplicationDocumentsDirectory()).path,
+          'HawkDocuments',
+        ),
+      ),
+    ];
+    for (final resolve in folders) {
+      try {
+        final folder = await resolve();
+        if (!await folder.exists()) continue;
+        await for (final file in folder.list(followLinks: false)) {
+          if (file is File && file.path.toLowerCase().endsWith('.hawk')) {
+            byPath[p.normalize(file.absolute.path)] = file;
           }
         }
+      } catch (e) {
+        debugPrint('Failed to list draft folder: $e');
       }
-
-      // 3. Legacy app documents directory for backwards compatibility
-      final appDir = await getApplicationDocumentsDirectory();
-      final legacyHawkDir = Directory(p.join(appDir.path, 'HawkDocuments'));
-      if (legacyHawkDir.path != hawkDir.path &&
-          legacyHawkDir.path != defaultHawkDir.path &&
-          await legacyHawkDir.exists()) {
-        final legacyEntities = await legacyHawkDir.list().toList();
-        for (final entity in legacyEntities.whereType<File>()) {
-          if (entity.path.toLowerCase().endsWith('.hawk') &&
-              !files.any((f) => p.basename(f.path) == p.basename(entity.path))) {
-            files.add(entity);
-          }
-        }
-      }
-
-      // Sort by modified date descending (newest first)
-      files.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
-      return files;
-    } catch (e) {
-      debugPrint("Failed to fetch saved .hawk files: $e");
-      return [];
     }
+    return byPath.values.toList()
+      ..sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
   }
 
   /// Deletes a saved .hawk file

@@ -9,19 +9,20 @@ import 'package:flutter/services.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUpAll(() {
+  late Directory tempDir;
+  setUp(() async {
+    tempDir = await Directory.systemTemp.createTemp('margin_test_');
+    addTearDown(() => tempDir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
       const MethodChannel('plugins.flutter.io/path_provider'),
       (MethodCall methodCall) async {
-        return Directory.systemTemp.path;
+        return tempDir.path;
       },
     );
   });
 
   test('Multi-image PDF creation and dynamic per-page dimension reading', () async {
-    final tempDir = await Directory.systemTemp.createTemp('margin_test_');
-
     // Create Image 1 (Portrait 600x800)
     final img1 = img.Image(width: 600, height: 800);
     img.fill(img1, color: img.ColorRgb8(255, 0, 0));
@@ -49,7 +50,5 @@ void main() {
     expect(doc.pages[1].size.width, equals(1200.0));
     expect(doc.pages[1].size.height, equals(600.0));
     doc.dispose();
-
-    await tempDir.delete(recursive: true);
   });
 }

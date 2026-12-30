@@ -16,6 +16,7 @@ import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
+import 'package:pdfhawk/logic/services/storage_service.dart';
 import 'package:pdfhawk/data/models/folder_model.dart';
 import 'package:pdfhawk/data/res/enum.dart';
 import 'package:pdfhawk/data/res/utils.dart';
@@ -77,10 +78,6 @@ class _FolderDocumentsPageState extends State<FolderDocumentsPage> {
     });
 
     try {
-      if (Platform.isAndroid && !widget.folder.isDefault) {
-        await FolderStorageService.ensureStoragePermission();
-      }
-
       final List<File> files;
       if (_useInitialFiles && widget.initialFiles != null) {
         files = widget.initialFiles!.where((f) => f.existsSync()).toList();
@@ -194,21 +191,23 @@ class _FolderDocumentsPageState extends State<FolderDocumentsPage> {
       );
 
       if (result != null && result.files.isNotEmpty) {
-        int copied = 0;
+        final copied = <String>[];
         for (var picked in result.files) {
           if (picked.path != null) {
             final srcFile = File(picked.path!);
             if (srcFile.existsSync()) {
-              final fileName = p.basename(picked.path!);
-              final destPath = p.join(widget.folder.path, fileName);
-              await srcFile.copy(destPath);
-              copied++;
+              final added = await StorageService.importFile(
+                srcFile,
+                Directory(widget.folder.path),
+                picked.name,
+              );
+              copied.add(p.basename(added.path));
             }
           }
         }
-        if (copied > 0) {
+        if (mounted && copied.isNotEmpty) {
           Fluttertoast.showToast(
-            msg: "Added $copied file(s) to ${widget.folder.name}",
+            msg: "Added ${copied.join(', ')} to ${widget.folder.name}",
           );
           _loadFolderContents();
         }
@@ -269,9 +268,7 @@ class _FolderDocumentsPageState extends State<FolderDocumentsPage> {
 
         return AlertDialog(
           backgroundColor: isDark ? Colors.grey.shade900 : Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: allradius(20.r),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: allradius(20.r)),
           title: Row(
             children: [
               _getFileIcon(file.path, size: 24),
@@ -1061,7 +1058,7 @@ class _FolderDocumentsPageState extends State<FolderDocumentsPage> {
             ),
             Gap(6.h),
             Text(
-              "PDF Hawk needs permission to access files in this folder.",
+              "To browse this folder directly, allow PDF Hawk to manage all files in shared storage.",
               textAlign: TextAlign.center,
               style: GoogleFonts.instrumentSans(
                 fontSize: 13.sp,
@@ -1078,9 +1075,7 @@ class _FolderDocumentsPageState extends State<FolderDocumentsPage> {
               label: const Text("Grant Storage Access"),
               style: ElevatedButton.styleFrom(
                 padding: EdgeInsets.symmetric(horizontal: 20.w, vertical: 12.h),
-                shape: RoundedRectangleBorder(
-                  borderRadius: allradius(12.r),
-                ),
+                shape: RoundedRectangleBorder(borderRadius: allradius(12.r)),
               ),
             ),
           ],
@@ -1126,9 +1121,7 @@ class _FolderDocumentsPageState extends State<FolderDocumentsPage> {
                 icon: const Icon(Icons.add_rounded),
                 label: const Text("Import File"),
                 style: ElevatedButton.styleFrom(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: allradius(12.r),
-                  ),
+                  shape: RoundedRectangleBorder(borderRadius: allradius(12.r)),
                 ),
               ),
             ],

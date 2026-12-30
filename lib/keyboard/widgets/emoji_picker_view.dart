@@ -8,7 +8,6 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 
 class EmojiPickerView extends StatefulWidget {
@@ -167,7 +166,7 @@ class _EmojiPickerViewState extends State<EmojiPickerView> {
                   child: Center(
                     child: Text(
                       emoji,
-                      style: GoogleFonts.notoColorEmoji(fontSize: 22.sp),
+                      style: TextStyle(fontSize: 22.sp),
                     ),
                   ),
                 ),

@@ -17,20 +17,14 @@ import 'package:pdfhawk/data/res/theme.dart';
 import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/interface/globals/pdf_page_renderer.dart';
 import 'package:pdfhawk/logic/helpers/image_to_pdf_helper.dart';
-import 'package:pdfx/pdfx.dart' as pdfx;
 import 'package:share_plus/share_plus.dart';
 
 /// Realtime PDF Preview Page: Compiles selected photos into a live PDF document
 /// and renders pages in high fidelity with paper styling, pinch-to-zoom, and instant export.
 class ImageToPdfPreviewPage extends StatefulWidget {
   final List<String> orderedImagePaths;
-  final void Function(List<String> paths)? onSavePdf;
 
-  const ImageToPdfPreviewPage({
-    super.key,
-    required this.orderedImagePaths,
-    this.onSavePdf,
-  });
+  const ImageToPdfPreviewPage({super.key, required this.orderedImagePaths});
 
   @override
   State<ImageToPdfPreviewPage> createState() => _ImageToPdfPreviewPageState();
@@ -39,6 +33,7 @@ class ImageToPdfPreviewPage extends StatefulWidget {
 class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
   late List<String> _paths;
   File? _compiledPdfFile;
+  int _generation = 0;
   int _totalPages = 0;
   bool _isCompiling = true;
   String? _compileError;
@@ -54,15 +49,25 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
   @override
   void dispose() {
     _scrollController.dispose();
-    if (_compiledPdfFile != null) {
-      PdfPageImageRenderer.closeDocument(_compiledPdfFile!.path);
-    }
+    _generation++;
+    _discardPreview(_compiledPdfFile);
     super.dispose();
   }
 
-  // --- REALTIME PDF COMPILATION ---
+  Future<void> _discardPreview(File? file) async {
+    if (file == null) return;
+    await PdfPageImageRenderer.closeDocument(file.path);
+    try {
+      await file.delete();
+    } on FileSystemException {
+      /* cache evicted */
+    }
+  }
 
   Future<void> _compilePdf() async {
+    final generation = ++_generation;
+    _discardPreview(_compiledPdfFile);
+    _compiledPdfFile = null;
     if (_paths.isEmpty) {
       setState(() {
         _compiledPdfFile = null;
@@ -84,11 +89,11 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
         quality: 92,
       );
 
-      // Open rendered document to get page count
-      final doc = await pdfx.PdfDocument.openFile(previewFile.path);
-      final count = doc.pagesCount;
-      await doc.close();
-
+      if (!mounted || generation != _generation) {
+        await _discardPreview(previewFile);
+        return;
+      }
+      final count = _paths.length;
       if (mounted) {
         setState(() {
           _compiledPdfFile = previewFile;
@@ -98,7 +103,7 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
       }
     } catch (e) {
       debugPrint("Error compiling realtime PDF preview: $e");
-      if (mounted) {
+      if (mounted && generation == _generation) {
         setState(() {
           _isCompiling = false;
           _compileError = e.toString();
@@ -116,15 +121,11 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
       return;
     }
 
-    final savedPdf = await ImageToPdfHelper.exportImagesToPdfDialog(
+    await ImageToPdfHelper.exportImagesToPdfDialog(
       context,
       imagePaths: _paths,
       openReaderOnSuccess: true,
     );
-
-    if (savedPdf != null && mounted) {
-      widget.onSavePdf?.call(_paths);
-    }
   }
 
   void _sharePreviewPdf() {
@@ -166,7 +167,9 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
         }
       },
       child: Scaffold(
-        backgroundColor: isDark ? const Color(0xFF101014) : const Color(0xFFE5E7EB),
+        backgroundColor: isDark
+            ? const Color(0xFF101014)
+            : const Color(0xFFE5E7EB),
         body: SafeArea(
           child: Stack(
             children: [
@@ -180,10 +183,10 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
                     child: _isCompiling
                         ? _buildCompilingState(isDark)
                         : _compileError != null
-                            ? _buildErrorState(isDark)
-                            : _paths.isEmpty
-                                ? _buildEmptyState(isDark)
-                                : _buildPdfPagesViewer(isDark, theme),
+                        ? _buildErrorState(isDark)
+                        : _paths.isEmpty
+                        ? _buildEmptyState(isDark)
+                        : _buildPdfPagesViewer(isDark, theme),
                   ),
 
                   // Bottom Docked Export Bar
@@ -355,7 +358,11 @@ class _ImageToPdfPreviewPageState extends State<ImageToPdfPreviewPage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.error_outline_rounded, size: 48.r, color: Colors.redAccent),
+            Icon(
+              Icons.error_outline_rounded,
+              size: 48.r,
+              color: Colors.redAccent,
+            ),
             Gap(12.h),
             Text(
               "Compilation Failed",

@@ -16,7 +16,10 @@ import 'package:flutter_image_filters/flutter_image_filters.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:image/image.dart' as img;
+import 'package:pdfhawk/logic/services/image_edit_history.dart';
+import 'package:pdfhawk/logic/services/image_save_service.dart';
+import 'package:pdfhawk/logic/services/image_compositor.dart';
+import 'package:pdfhawk/logic/services/image_preview.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:pdfhawk/data/class/editor_overlay_item.dart';
@@ -27,9 +30,8 @@ import 'package:pdfhawk/data/res/utils.dart';
 import 'package:pdfhawk/interface/dialogs/color_wheel_dialog.dart';
 import 'package:pdfhawk/interface/painters/crop_overlay_painter.dart';
 import 'package:pdfhawk/interface/painters/drawing_painter.dart';
-import 'package:pdfhawk/interface/painters/knob_painter.dart';
+import 'package:pdfhawk/interface/globals/image_adjustments.dart';
 import 'package:pdfhawk/interface/painters/shape_painter.dart';
-import 'package:pdfhawk/interface/painters/slider_painter.dart';
 import 'package:pdfhawk/logic/helpers/pdf_helper.dart';
 import 'package:pdfhawk/logic/services/process_image_edit_isolate.dart';
 
@@ -48,17 +50,18 @@ class ImagesEditorPage extends StatefulWidget {
 }
 
 class _ImagesEditorPageState extends State<ImagesEditorPage> {
-  late String _currentPath;
+  late final ImageEditHistory _history;
+  String get _currentPath => _history.current;
+  List<DrawingPath> get _drawingPaths => _history.strokes;
+  ImagePreview? _preview;
+  int _loadId = 0;
+  bool _previewFailed = false;
   late PageController _filterPageController;
   bool _isProcessing = false;
   int _activeTab = -1;
   int? _selectedOverlayIndex;
   bool _isOverlayRotateActive = false;
-  final List<DrawingPath> _drawingPaths = [];
   final List<EditorOverlayItem> _overlayItems = [];
-  final List<List<DrawingPath>> _drawingUndoHistory = [];
-  final List<List<DrawingPath>> _drawingRedoHistory = [];
-
   // Zoom & Pan Controller for Detailed Drawing
   final TransformationController _zoomTransformationController =
       TransformationController();
@@ -70,8 +73,6 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
   int? _selectedDrawingPathIndex;
   Offset? _eyedropperPos;
   Color? _eyedropperSampledColor;
-  img.Image? _cachedDecodedImageForEyedropper;
-
   // Auto-bake thresholds to prevent memory bloating
   static const int _maxStrokesBeforeBake = 25;
   static const int _maxPointsBeforeBake = 800;
@@ -84,35 +85,8 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
     return count;
   }
 
-  final Map<String, Size> _imageNaturalSizes = {};
-
-  void _resolveImageSize(String path) {
-    if (_imageNaturalSizes.containsKey(path)) return;
-    final file = File(path);
-    if (!file.existsSync()) return;
-    FileImage(file)
-        .resolve(const ImageConfiguration())
-        .addListener(
-          ImageStreamListener((info, _) {
-            final size = Size(
-              info.image.width.toDouble(),
-              info.image.height.toDouble(),
-            );
-            final hadSize = _imageNaturalSizes.containsKey(path);
-            _imageNaturalSizes[path] = size;
-            if (!hadSize && mounted) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) {
-                  setState(() {});
-                }
-              });
-            }
-          }),
-        );
-  }
-
   Rect _calculateFittedImageRect(Size containerSize, String path) {
-    final imageSize = _imageNaturalSizes[path];
+    final imageSize = _preview?.original;
     if (imageSize == null || imageSize.width <= 0 || imageSize.height <= 0) {
       return Rect.fromLTWH(0, 0, containerSize.width, containerSize.height);
     }
@@ -128,8 +102,7 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
   }
 
   // Texture & Filter Selection
-  TextureSource? _currentTextureSource;
-  TextureSource? _thumbnailTextureSource;
+  TextureSource? get _currentTextureSource => _preview?.texture;
   String _selectedFilterId = 'none';
 
   List<EditorFilterItem> get _filters => kAppEditorFilters;
@@ -159,7 +132,7 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
   @override
   void initState() {
     super.initState();
-    _currentPath = widget.imagePath;
+    _history = ImageEditHistory(widget.imagePath);
     _filterPageController = PageController(
       viewportFraction: 0.22,
       initialPage: 0,
@@ -172,7 +145,6 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
         });
       }
     });
-    _resolveImageSize(_currentPath);
     _loadTexturesForCurrentImage();
   }
 
@@ -184,24 +156,29 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
   }
 
   Future<void> _loadTexturesForCurrentImage() async {
-    final file = File(_currentPath);
-    if (!file.existsSync()) return;
-
+    final id = ++_loadId;
+    final previous = _preview;
+    _preview = null;
+    _previewFailed = false;
+    if (previous != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+    }
     try {
-      final tex = await TextureSource.fromFile(file);
-      if (mounted) {
-        setState(() {
-          _currentTextureSource = tex;
-          _thumbnailTextureSource = tex;
-        });
+      final preview = await ImagePreview.load(_currentPath);
+      if (!mounted || id != _loadId) {
+        preview.dispose();
+        return;
       }
+      setState(() => _preview = preview);
     } catch (e) {
-      debugPrint("Error loading TextureSource: $e");
+      if (mounted && id == _loadId) setState(() => _previewFailed = true);
     }
   }
 
   @override
   void dispose() {
+    _preview?.dispose();
+    _history.dispose();
     _filterPageController.dispose();
     _zoomTransformationController.dispose();
     for (final f in _filters) {
@@ -210,39 +187,7 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
     super.dispose();
   }
 
-  // History for Undo / Redo
-  final List<String> _undoHistory = [];
-  final List<String> _redoHistory = [];
-
-  void _saveDrawingStateForUndo() {
-    final currentClones = _drawingPaths.map((p) => p.clone()).toList();
-    _drawingUndoHistory.add(currentClones);
-    _drawingRedoHistory.clear();
-  }
-
-  void _undoDrawing() {
-    if (_drawingUndoHistory.isEmpty) return;
-    final prevState = _drawingUndoHistory.removeLast();
-    _drawingRedoHistory.add(_drawingPaths.map((p) => p.clone()).toList());
-    setState(() {
-      _drawingPaths.clear();
-      _drawingPaths.addAll(prevState.map((p) => p.clone()));
-      _selectedDrawingPathIndex = null;
-    });
-    plainToast(msg: "Drawing Undo applied");
-  }
-
-  void _redoDrawing() {
-    if (_drawingRedoHistory.isEmpty) return;
-    final nextState = _drawingRedoHistory.removeLast();
-    _drawingUndoHistory.add(_drawingPaths.map((p) => p.clone()).toList());
-    setState(() {
-      _drawingPaths.clear();
-      _drawingPaths.addAll(nextState.map((p) => p.clone()));
-      _selectedDrawingPathIndex = null;
-    });
-    plainToast(msg: "Drawing Redo applied");
-  }
+  void _saveDrawingStateForUndo() => _history.checkpoint();
 
   void _deleteSelectedDrawingPath() {
     if (_selectedDrawingPathIndex == null ||
@@ -257,74 +202,21 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
     plainToast(msg: "Selected stroke deleted");
   }
 
-  bool get _canUndo {
-    final hasDrawingUndo = _drawingUndoHistory.isNotEmpty;
-    if (_activeTab == 4) {
-      return hasDrawingUndo;
-    }
-    final hasImageUndo = _undoHistory.isNotEmpty;
-    return hasDrawingUndo || hasImageUndo;
-  }
+  bool get _canUndo => _history.canUndo(_activeTab == 4);
+  bool get _canRedo => _history.canRedo(_activeTab == 4);
+  void _undo() => _moveHistory(false);
+  void _redo() => _moveHistory(true);
 
-  bool get _canRedo {
-    final hasDrawingRedo = _drawingRedoHistory.isNotEmpty;
-    if (_activeTab == 4) {
-      return hasDrawingRedo;
-    }
-    final hasImageRedo = _redoHistory.isNotEmpty;
-    return hasDrawingRedo || hasImageRedo;
-  }
-
-  void _undo() {
-    final hasDrawingUndo = _drawingUndoHistory.isNotEmpty;
-    if (_activeTab == 4) {
-      if (hasDrawingUndo) {
-        _undoDrawing();
-        return;
-      }
-    } else if (hasDrawingUndo) {
-      _undoDrawing();
-      return;
-    }
-
-    if (!_canUndo || _undoHistory.isEmpty) return;
-    final prevPath = _undoHistory.removeLast();
-    _redoHistory.add(_currentPath);
-    PaintingBinding.instance.imageCache.evict(FileImage(File(_currentPath)));
-    _cachedDecodedImageForEyedropper = null;
-
+  void _moveHistory(bool redo) {
+    if (_isProcessing || !(redo ? _canRedo : _canUndo)) return;
+    final previous = _currentPath;
     setState(() {
-      _currentPath = prevPath;
-      _resetCurrentEdits();
+      _history.move(redo: redo);
+      _selectedDrawingPathIndex = null;
+      if (previous != _currentPath) _resetCurrentEdits();
     });
-    _loadTexturesForCurrentImage();
-    plainToast(msg: "Undo applied");
-  }
-
-  void _redo() {
-    final hasDrawingRedo = _drawingRedoHistory.isNotEmpty;
-    if (_activeTab == 4) {
-      if (hasDrawingRedo) {
-        _redoDrawing();
-        return;
-      }
-    } else if (hasDrawingRedo) {
-      _redoDrawing();
-      return;
-    }
-
-    if (!_canRedo || _redoHistory.isEmpty) return;
-    final nextPath = _redoHistory.removeLast();
-    _undoHistory.add(_currentPath);
-    PaintingBinding.instance.imageCache.evict(FileImage(File(_currentPath)));
-    _cachedDecodedImageForEyedropper = null;
-
-    setState(() {
-      _currentPath = nextPath;
-      _resetCurrentEdits();
-    });
-    _loadTexturesForCurrentImage();
-    plainToast(msg: "Redo applied");
+    if (previous != _currentPath) _loadTexturesForCurrentImage();
+    plainToast(msg: redo ? 'Redo applied' : 'Undo applied');
   }
 
   bool get _hasPendingEdits {
@@ -368,37 +260,9 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
   }
 
   Future<void> _sampleColorAt(Offset localPos, Size canvasSize) async {
-    if (_cachedDecodedImageForEyedropper == null) {
-      final file = File(_currentPath);
-      if (file.existsSync()) {
-        final bytes = await file.readAsBytes();
-        _cachedDecodedImageForEyedropper = img.decodeImage(bytes);
-      }
-    }
-
-    final decoded = _cachedDecodedImageForEyedropper;
-    if (decoded == null) return;
-
-    final normX = (localPos.dx / canvasSize.width).clamp(0.0, 1.0);
-    final normY = (localPos.dy / canvasSize.height).clamp(0.0, 1.0);
-
-    final px = (normX * (decoded.width - 1)).round().clamp(
-      0,
-      decoded.width - 1,
-    );
-    final py = (normY * (decoded.height - 1)).round().clamp(
-      0,
-      decoded.height - 1,
-    );
-
-    final pixel = decoded.getPixel(px, py);
-    final color = Color.fromARGB(
-      255,
-      pixel.r.toInt(),
-      pixel.g.toInt(),
-      pixel.b.toInt(),
-    );
-
+    final preview = _preview;
+    final color = await preview?.sample(localPos, canvasSize);
+    if (!mounted || preview != _preview || color == null) return;
     setState(() {
       _eyedropperPos = localPos;
       _eyedropperSampledColor = color;
@@ -417,20 +281,22 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
     bool showNotification = false,
   }) async {
     final strokes = List<DrawingPath>.from(_drawingPaths);
-    if (strokes.isEmpty) return;
-
+    if (strokes.isEmpty || _isProcessing) return;
+    setState(() => _isProcessing = true);
     try {
-      final bakedFile = await _bakeStrokesToFile(_currentPath, strokes);
-
-      _undoHistory.add(_currentPath);
-      _redoHistory.clear();
-
+      final bakedFile = await ImageCompositor.bake(
+        _currentPath,
+        strokes,
+        const [],
+      );
+      if (!mounted) {
+        await bakedFile.delete();
+        return;
+      }
       setState(() {
-        _currentPath = bakedFile.path;
-        _drawingPaths.clear();
+        _history.commit(bakedFile.path);
         _currentDrawingPoints.clear();
         _selectedDrawingPathIndex = null;
-        _cachedDecodedImageForEyedropper = null;
       });
 
       await _loadTexturesForCurrentImage();
@@ -440,163 +306,9 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
       }
     } catch (e) {
       debugPrint("Error baking strokes into image: $e");
+    } finally {
+      if (mounted) setState(() => _isProcessing = false);
     }
-  }
-
-  Future<File> _bakeStrokesToFile(
-    String imagePath,
-    List<DrawingPath> strokes,
-  ) async {
-    final currentFile = File(imagePath);
-    final imageBytes = await currentFile.readAsBytes();
-    final ui.Codec codec = await ui.instantiateImageCodec(imageBytes);
-    final ui.FrameInfo frameInfo = await codec.getNextFrame();
-    final ui.Image baseUiImage = frameInfo.image;
-
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    final imgWidth = baseUiImage.width.toDouble();
-    final imgHeight = baseUiImage.height.toDouble();
-
-    canvas.drawImage(baseUiImage, Offset.zero, Paint());
-
-    // 1. Render Overlays (Images, Shapes, Text)
-    for (final item in _overlayItems) {
-      canvas.save();
-      final cx = item.position.dx * imgWidth;
-      final cy = item.position.dy * imgHeight;
-      final itemW = item.width * imgWidth;
-      final itemH = item.height * imgHeight;
-
-      canvas.translate(cx, cy);
-      canvas.rotate(item.rotation * (pi / 180));
-
-      final rect = Rect.fromCenter(
-        center: Offset.zero,
-        width: itemW,
-        height: itemH,
-      );
-
-      switch (item.type) {
-        case ElementType.image:
-          if (item.imagePath != null && File(item.imagePath!).existsSync()) {
-            try {
-              final ovBytes = await File(item.imagePath!).readAsBytes();
-              final ovCodec = await ui.instantiateImageCodec(ovBytes);
-              final ovFrame = await ovCodec.getNextFrame();
-              final ovImage = ovFrame.image;
-              final ovPaint = Paint()
-                ..color = Color.fromRGBO(
-                  255,
-                  255,
-                  255,
-                  item.opacity.clamp(0.0, 1.0),
-                );
-              canvas.drawImageRect(
-                ovImage,
-                Rect.fromLTWH(
-                  0,
-                  0,
-                  ovImage.width.toDouble(),
-                  ovImage.height.toDouble(),
-                ),
-                rect,
-                ovPaint,
-              );
-              ovImage.dispose();
-            } catch (e) {
-              debugPrint("Error baking overlay image: $e");
-            }
-          }
-          break;
-
-        case ElementType.shape:
-          final painter = ShapePainter(
-            shapeType: item.shapeType,
-            fillColor: item.fillColor,
-            borderColor: item.strokeColor,
-            borderWidth: item.strokeWidth * (imgWidth / 360.0),
-            isFilled: item.isFilled,
-          );
-          canvas.save();
-          canvas.translate(-itemW / 2, -itemH / 2);
-          painter.paint(canvas, Size(itemW, itemH));
-          canvas.restore();
-          break;
-
-        case ElementType.text:
-          if (item.backgroundColor != null) {
-            final bgPaint = Paint()..color = item.backgroundColor!;
-            canvas.drawRRect(
-              RRect.fromRectAndRadius(rect, Radius.circular(itemW * 0.08)),
-              bgPaint,
-            );
-          }
-          final textSpan = TextSpan(
-            text: item.text,
-            style: TextStyle(
-              color: item.textColor,
-              fontSize: item.fontSize * (imgWidth / 360.0),
-              fontWeight: item.isBold ? FontWeight.bold : FontWeight.normal,
-              fontStyle: item.isItalic ? FontStyle.italic : FontStyle.normal,
-            ),
-          );
-          final textPainter = TextPainter(
-            text: textSpan,
-            textAlign: TextAlign.center,
-            textDirection: TextDirection.ltr,
-          );
-          textPainter.layout(maxWidth: itemW * 1.5);
-          textPainter.paint(
-            canvas,
-            Offset(-textPainter.width / 2, -textPainter.height / 2),
-          );
-          break;
-      }
-
-      canvas.restore();
-    }
-
-    // 2. Render Drawing Strokes
-    for (final stroke in strokes) {
-      if (stroke.points.isEmpty) continue;
-      final strokePaint = Paint()
-        ..color = stroke.isHighlighter
-            ? stroke.color.withValues(alpha: 0.4)
-            : stroke.color
-        ..strokeWidth = stroke.strokeWidth * (imgWidth / 360.0)
-        ..style = PaintingStyle.stroke
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round;
-
-      final path = Path();
-      final first = stroke.points.first;
-      path.moveTo(first.dx * imgWidth, first.dy * imgHeight);
-      for (int i = 1; i < stroke.points.length; i++) {
-        final pt = stroke.points[i];
-        path.lineTo(pt.dx * imgWidth, pt.dy * imgHeight);
-      }
-      canvas.drawPath(path, strokePaint);
-    }
-
-    final picture = recorder.endRecording();
-    final bakedUiImage = await picture.toImage(
-      baseUiImage.width,
-      baseUiImage.height,
-    );
-    final byteData = await bakedUiImage.toByteData(
-      format: ui.ImageByteFormat.png,
-    );
-
-    final tempDir = await getTemporaryDirectory();
-    final bakedFilePath =
-        "${tempDir.path}/annotated_${DateTime.now().millisecondsSinceEpoch}.png";
-    final bakedFile = File(bakedFilePath);
-    await bakedFile.writeAsBytes(byteData!.buffer.asUint8List());
-
-    baseUiImage.dispose();
-    bakedUiImage.dispose();
-    return bakedFile;
   }
 
   void _onDrawingPanStart(Offset localPos, Size size) {
@@ -816,39 +528,50 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
     });
   }
 
-  Future<void> _applyAndSaveCurrentEdits() async {
-    if (_isProcessing) return;
+  Future<bool> _applyAndSaveCurrentEdits() async {
+    if (_isProcessing) return false;
+    File? intermediate;
     setState(() {
       _isProcessing = true;
     });
 
     try {
+      String input = _currentPath;
+      if (_drawingPaths.isNotEmpty || _overlayItems.isNotEmpty) {
+        intermediate = await ImageCompositor.bake(
+          input,
+          _drawingPaths,
+          _overlayItems,
+        );
+        input = intermediate.path;
+      }
       Uint8List? shaderBytes;
-      // 1. If shader filter is active, export from GPU shader
       if (_selectedFilterId != 'none') {
+        final tex = await TextureSource.fromFile(File(input));
         try {
-          final tex = await TextureSource.fromFile(File(_currentPath));
-          final renderedImage = await _selectedFilterItem.config.export(
+          final rendered = await _selectedFilterItem.config.export(
             tex,
             tex.size,
           );
-          final byteData = await renderedImage.toByteData(
-            format: ui.ImageByteFormat.png,
-          );
-          if (byteData != null) {
-            shaderBytes = byteData.buffer.asUint8List();
+          try {
+            final data = await rendered.toByteData(
+              format: ui.ImageByteFormat.png,
+            );
+            if (data == null) throw StateError('Filter output unavailable');
+            shaderBytes = data.buffer.asUint8List();
+          } finally {
+            if (!identical(rendered, tex.image)) rendered.dispose();
           }
-        } catch (e) {
-          debugPrint("GPU shader export error: $e");
+        } finally {
+          tex.image.dispose();
         }
       }
-
       final tempDir = await getTemporaryDirectory();
       final tempFilePath =
-          "${tempDir.path}/scan_preview_${DateTime.now().millisecondsSinceEpoch}.jpg";
+          "${tempDir.path}/scan_preview_${DateTime.now().millisecondsSinceEpoch}.png";
 
       final params = ImageEditParams(
-        inputPath: _currentPath,
+        inputPath: input,
         outputPath: tempFilePath,
         cropLeft: _cropLeft,
         cropTop: _cropTop,
@@ -864,28 +587,42 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
         shaderProcessedBytes: shaderBytes,
       );
 
-      final success = await compute(processImageEditsIsolate, params);
-
-      if (success) {
-        final oldPath = _currentPath;
-        _undoHistory.add(oldPath);
-        _redoHistory.clear();
-
-        // Evict old file from Flutter ImageCache to free memory
-        PaintingBinding.instance.imageCache.evict(FileImage(File(oldPath)));
-        _cachedDecodedImageForEyedropper = null;
-
-        setState(() {
-          _currentPath = tempFilePath;
-          _resetCurrentEdits();
-        });
-        _loadTexturesForCurrentImage();
+      final onlyGraphics =
+          intermediate != null &&
+          shaderBytes == null &&
+          !_isCropActive &&
+          !_flipHorizontal &&
+          !_flipVertical &&
+          _brightness == 0 &&
+          _contrast == 0 &&
+          _saturation == 0 &&
+          _rotationAngle == 0;
+      if (!onlyGraphics && !await compute(processImageEditsIsolate, params)) {
+        throw StateError('Unable to process image');
       }
+      final output = onlyGraphics ? input : tempFilePath;
+      if (onlyGraphics) intermediate = null;
+      if (!mounted) {
+        await File(output).delete();
+        return false;
+      }
+      setState(() {
+        _history.commit(output);
+        _resetCurrentEdits();
+      });
+      _loadTexturesForCurrentImage();
+      return true;
     } catch (e) {
-      if (mounted) {
-        plainToast(msg: "Error updating preview: $e");
-      }
+      if (mounted) plainToast(msg: 'Error updating preview: $e');
+      return false;
     } finally {
+      if (intermediate != null) {
+        try {
+          await intermediate.delete();
+        } on FileSystemException {
+          /* evicted */
+        }
+      }
       if (mounted) {
         setState(() {
           _isProcessing = false;
@@ -928,56 +665,31 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
   }
 
   Future<void> _onDone() async {
-    // 1. Bake drawing strokes & overlays if present
-    if (_drawingPaths.isNotEmpty || _overlayItems.isNotEmpty) {
-      setState(() => _isProcessing = true);
-      final currentFile = File(_currentPath);
-      if (currentFile.existsSync()) {
-        try {
-          final bakedFile = await _bakeStrokesToFile(
-            _currentPath,
-            _drawingPaths,
-          );
-          _currentPath = bakedFile.path;
-        } catch (e) {
-          debugPrint("Error baking strokes & overlays: $e");
-        }
-      }
-      _drawingPaths.clear();
-      _overlayItems.clear();
+    if (_isProcessing) return;
+    if (_hasPendingEdits && !await _applyAndSaveCurrentEdits()) return;
+    if (!mounted) return;
+    setState(() => _isProcessing = true);
+    final String output;
+    try {
+      output = _currentPath == widget.imagePath
+          ? _currentPath
+          : (await ImageSaveService.saveCopy(File(widget.imagePath), File(_currentPath))).path;
+    } catch (e) {
       if (mounted) {
         setState(() => _isProcessing = false);
+        plainToast(msg: 'Could not save an edited copy. Please try again.');
       }
+      return;
     }
-
-    // 2. Apply any pending filter/crop/adjustment edits
-    if (_hasPendingEdits) {
-      await _applyAndSaveCurrentEdits();
-    }
-
-    // 3. Save final image and notify caller
-    try {
-      final originalFile = File(widget.imagePath);
-      final currentBakedFile = File(_currentPath);
-      if (currentBakedFile.existsSync() &&
-          currentBakedFile.path != originalFile.path) {
-        await currentBakedFile.copy(originalFile.path);
-      }
-    } catch (e) {
-      debugPrint("Note: Unable to overwrite original path: $e");
-      plainToast(msg: "Failed to save Image");
-    }
-    widget.onSave(_currentPath);
-    if (mounted) {
-      Navigator.pop(context);
-    }
+    if (!mounted) return;
+    widget.onSave(output);
+    if (mounted) Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
     double w = getWidth(context);
     double h = getHeight(context);
-    final file = File(_currentPath);
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
@@ -986,245 +698,261 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
       },
       child: Scaffold(
         backgroundColor: black,
-        body: SafeArea(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(child: SizedBox()),
-              // Preview Area
-              Container(
-                height: h / 1.6,
-                margin: EdgeInsets.only(bottom: 50),
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: 12.w,
-                    vertical: 6.h,
-                  ),
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      if (!file.existsSync()) {
-                        return const Center(
-                          child: Text(
-                            "Image file not found",
-                            style: TextStyle(color: Colors.white60),
-                          ),
+        body: AbsorbPointer(
+          absorbing: _isProcessing,
+          child: SafeArea(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(child: SizedBox()),
+                // Preview Area
+                Container(
+                  height: h / 1.6,
+                  margin: EdgeInsets.only(bottom: 50),
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 12.w,
+                      vertical: 6.h,
+                    ),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final preview = _preview;
+                        if (preview == null) {
+                          return Center(
+                            child: _previewFailed
+                                ? const Text(
+                                    'Could not open image',
+                                    style: TextStyle(color: Colors.white),
+                                  )
+                                : const CircularProgressIndicator(),
+                          );
+                        }
+                        final imageWidget = RawImage(
+                          image: preview.texture.image,
+                          fit: BoxFit.contain,
+                          width: constraints.maxWidth,
+                          height: constraints.maxHeight,
                         );
-                      }
-
-                      _resolveImageSize(_currentPath);
-
-                      final imageWidget = Image.file(
-                        file,
-                        fit: BoxFit.contain,
-                        width: constraints.maxWidth,
-                        height: constraints.maxHeight,
-                      );
-
-                      return Stack(
-                        children: [
-                          InteractiveViewer(
-                            transformationController:
-                                _zoomTransformationController,
-                            minScale: 1.0,
-                            maxScale: 8.0,
-                            panEnabled:
-                                _activeTab == 4 &&
-                                _drawingTool == DrawingTool.zoom,
-                            scaleEnabled:
-                                _activeTab == 4 &&
-                                _drawingTool == DrawingTool.zoom,
-                            clipBehavior: Clip.hardEdge,
-                            child: Stack(
-                              children: [
-                                Center(
-                                  child: ColorFiltered(
-                                    colorFilter: _getAdjustmentColorFilter(),
-                                    child: Transform(
-                                      alignment: Alignment.center,
-                                      transform: Matrix4.identity()
-                                        ..rotateZ(_rotationAngle * (pi / 180))
-                                        ..scaleByDouble(
-                                          _flipHorizontal ? -1.0 : 1.0,
-                                          _flipVertical ? -1.0 : 1.0,
-                                          1.0,
-                                          1.0,
-                                        ),
-                                      child:
-                                          (_selectedFilterId != 'none' &&
-                                              _currentTextureSource != null)
-                                          ? ImageShaderPreview(
-                                              texture: _currentTextureSource!,
-                                              configuration:
-                                                  _selectedFilterItem.config,
-                                              fix: BoxFit.contain,
-                                            )
-                                          : imageWidget,
-                                    ),
-                                  ),
-                                ),
-                                _buildOverlayLayer(constraints, _currentPath),
-                                _buildDrawingOverlay(constraints, _currentPath),
-                                if (_isCropActive)
-                                  _buildCropOverlay(constraints),
-                                if (_isRotateActive)
-                                  Center(child: _buildCircularAngleKnob()),
-                                if (_isOverlayRotateActive &&
-                                    _selectedOverlayIndex != null &&
-                                    _selectedOverlayIndex! <
-                                        _overlayItems.length)
+                        return Stack(
+                          children: [
+                            InteractiveViewer(
+                              transformationController:
+                                  _zoomTransformationController,
+                              minScale: 1.0,
+                              maxScale: 8.0,
+                              panEnabled:
+                                  _activeTab == 4 &&
+                                  _drawingTool == DrawingTool.zoom,
+                              scaleEnabled:
+                                  _activeTab == 4 &&
+                                  _drawingTool == DrawingTool.zoom,
+                              clipBehavior: Clip.hardEdge,
+                              child: Stack(
+                                children: [
                                   Center(
-                                    child: _buildOverlayRotationKnob(
-                                      _overlayItems[_selectedOverlayIndex!],
+                                    child: ColorFiltered(
+                                      colorFilter: _getAdjustmentColorFilter(),
+                                      child: Transform(
+                                        alignment: Alignment.center,
+                                        transform: Matrix4.identity()
+                                          ..rotateZ(_rotationAngle * (pi / 180))
+                                          ..scaleByDouble(
+                                            _flipHorizontal ? -1.0 : 1.0,
+                                            _flipVertical ? -1.0 : 1.0,
+                                            1.0,
+                                            1.0,
+                                          ),
+                                        child:
+                                            (_selectedFilterId != 'none' &&
+                                                _currentTextureSource != null)
+                                            ? ImageShaderPreview(
+                                                texture: _currentTextureSource!,
+                                                configuration:
+                                                    _selectedFilterItem.config,
+                                                fix: BoxFit.contain,
+                                              )
+                                            : imageWidget,
+                                      ),
                                     ),
                                   ),
-                              ],
-                            ),
-                          ),
-                          if (_zoomScale > 1.05)
-                            Positioned(
-                              top: 10,
-                              right: 12,
-                              child: GestureDetector(
-                                onTap: _resetZoom,
-                                child: Container(
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: 10.w,
-                                    vertical: 5.h,
+                                  _buildOverlayLayer(constraints, _currentPath),
+                                  _buildDrawingOverlay(
+                                    constraints,
+                                    _currentPath,
                                   ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black87,
-                                    borderRadius: allradius(16.r),
-                                    border: Border.all(
-                                      color: yellow,
-                                      width: 1.2,
-                                    ),
-                                    boxShadow: const [
-                                      BoxShadow(
-                                        color: Colors.black45,
-                                        blurRadius: 6,
-                                      ),
-                                    ],
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.zoom_out_map_rounded,
-                                        color: yellow,
-                                        size: 14.sp,
-                                      ),
-                                      SizedBox(width: 4.w),
-                                      Text(
-                                        "Reset ${_zoomScale.toStringAsFixed(1)}x",
-                                        style: GoogleFonts.outfit(
-                                          color: Colors.white,
-                                          fontSize: 12.sp,
-                                          fontWeight: FontWeight.w600,
+                                  if (_isCropActive)
+                                    _buildCropOverlay(constraints),
+                                  if (_isRotateActive)
+                                    Center(
+                                      child: RotationKnob(
+                                        angle: _rotationAngle,
+                                        onChanged: (value) => setState(
+                                          () => _rotationAngle = value,
                                         ),
                                       ),
-                                    ],
+                                    ),
+                                  if (_isOverlayRotateActive &&
+                                      _selectedOverlayIndex != null &&
+                                      _selectedOverlayIndex! <
+                                          _overlayItems.length)
+                                    Center(
+                                      child: _buildOverlayRotationKnob(
+                                        _overlayItems[_selectedOverlayIndex!],
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (_zoomScale > 1.05)
+                              Positioned(
+                                top: 10,
+                                right: 12,
+                                child: GestureDetector(
+                                  onTap: _resetZoom,
+                                  child: Container(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: 10.w,
+                                      vertical: 5.h,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black87,
+                                      borderRadius: allradius(16.r),
+                                      border: Border.all(
+                                        color: yellow,
+                                        width: 1.2,
+                                      ),
+                                      boxShadow: const [
+                                        BoxShadow(
+                                          color: Colors.black45,
+                                          blurRadius: 6,
+                                        ),
+                                      ],
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.zoom_out_map_rounded,
+                                          color: yellow,
+                                          size: 14.sp,
+                                        ),
+                                        SizedBox(width: 4.w),
+                                        Text(
+                                          "Reset ${_zoomScale.toStringAsFixed(1)}x",
+                                          style: GoogleFonts.outfit(
+                                            color: Colors.white,
+                                            fontSize: 12.sp,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                        ],
-                      );
-                    },
+                          ],
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ),
-              // Bottom Control Panel
-              if (_activeTab != -1)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 20),
-                  child: _buildActiveTabContent(),
-                ),
-              // Tab Bar (Bottom)
-              if (_activeTab == -1)
-                Padding(
-                  padding: EdgeInsets.only(bottom: 16.h),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: w,
-                        padding: EdgeInsets.symmetric(horizontal: 5.h),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _buildTabButton(
-                              3,
-                              Icons.crop_rotate_rounded,
-                              "Crop",
-                            ),
-                            _buildTabButton(1, Icons.tune_rounded, "Adjust"),
-                            _buildTabButton(
-                              0,
-                              CommunityMaterialIcons.image_filter_black_white,
-                              "Filter",
-                            ),
-                            _buildTabButton(4, Icons.draw_rounded, "Markup"),
-                            _buildTabButton(2, Icons.image_outlined, "Overlay"),
-                          ],
-                        ),
-                      ),
-                      Gap(40.h),
-                      SizedBox(
-                        width: w,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            InkWell(
-                              onTap: () => cancelEditing(context),
-                              borderRadius: allradius(8.r),
-                              child: Padding(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 16.w,
-                                  vertical: 8.h,
-                                ),
-                                child: Text(
-                                  "Cancel",
-                                  style: GoogleFonts.lato(
-                                    fontSize: 15.sp,
-                                    fontWeight: FontWeight.w600,
-                                    color: yellow,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Row(
-                              children: [
-                                _buildUndoButton(),
-                                Gap(20),
-                                _buildRedoButton(),
-                              ],
-                            ),
-                            InkWell(
-                              onTap: _onDone,
-                              borderRadius: allradius(8.r),
-                              child: Padding(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 16.w,
-                                  vertical: 8.h,
-                                ),
-                                child: Text(
-                                  "Save",
-                                  style: GoogleFonts.lato(
-                                    fontSize: 15.sp,
-                                    fontWeight: FontWeight.w600,
-                                    color: yellow,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+                // Bottom Control Panel
+                if (_activeTab != -1)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 20),
+                    child: _buildActiveTabContent(),
                   ),
-                ),
-            ],
+                // Tab Bar (Bottom)
+                if (_activeTab == -1)
+                  Padding(
+                    padding: EdgeInsets.only(bottom: 16.h),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: w,
+                          padding: EdgeInsets.symmetric(horizontal: 5.h),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _buildTabButton(
+                                3,
+                                Icons.crop_rotate_rounded,
+                                "Crop",
+                              ),
+                              _buildTabButton(1, Icons.tune_rounded, "Adjust"),
+                              _buildTabButton(
+                                0,
+                                CommunityMaterialIcons.image_filter_black_white,
+                                "Filter",
+                              ),
+                              _buildTabButton(4, Icons.draw_rounded, "Markup"),
+                              _buildTabButton(
+                                2,
+                                Icons.image_outlined,
+                                "Overlay",
+                              ),
+                            ],
+                          ),
+                        ),
+                        Gap(40.h),
+                        SizedBox(
+                          width: w,
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              InkWell(
+                                onTap: () => cancelEditing(context),
+                                borderRadius: allradius(8.r),
+                                child: Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 16.w,
+                                    vertical: 8.h,
+                                  ),
+                                  child: Text(
+                                    "Cancel",
+                                    style: GoogleFonts.lato(
+                                      fontSize: 15.sp,
+                                      fontWeight: FontWeight.w600,
+                                      color: yellow,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Row(
+                                children: [
+                                  _buildUndoButton(),
+                                  Gap(20),
+                                  _buildRedoButton(),
+                                ],
+                              ),
+                              InkWell(
+                                onTap: _onDone,
+                                borderRadius: allradius(8.r),
+                                child: Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 16.w,
+                                    vertical: 8.h,
+                                  ),
+                                  child: Text(
+                                    "Save",
+                                    style: GoogleFonts.lato(
+                                      fontSize: 15.sp,
+                                      fontWeight: FontWeight.w600,
+                                      color: yellow,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1497,9 +1225,9 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
                               ),
                               child: ClipRRect(
                                 borderRadius: allradius(6.r),
-                                child: _thumbnailTextureSource != null
+                                child: _currentTextureSource != null
                                     ? ImageShaderPreview(
-                                        texture: _thumbnailTextureSource!,
+                                        texture: _currentTextureSource!,
                                         configuration: item.config,
                                         fix: BoxFit.cover,
                                       )
@@ -1574,19 +1302,19 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
           padding: const EdgeInsets.symmetric(horizontal: 12.0),
           child: Column(
             children: [
-              _buildSliderRow(
+              AdjustmentSlider(
                 "Brightness",
                 Icons.wb_sunny_rounded,
                 _brightness,
                 (val) => setState(() => _brightness = val),
               ),
-              _buildSliderRow(
+              AdjustmentSlider(
                 "Contrast",
                 Icons.contrast_rounded,
                 _contrast,
                 (val) => setState(() => _contrast = val),
               ),
-              _buildSliderRow(
+              AdjustmentSlider(
                 "Saturation",
                 Icons.color_lens_rounded,
                 _saturation,
@@ -2793,176 +2521,11 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
     );
   }
 
-  Widget _buildOverlayRotationKnob(EditorOverlayItem item) {
-    const knobSize = 210.0;
-
-    return GestureDetector(
-      onPanStart: (details) =>
-          _onOverlayKnobPan(details.localPosition, knobSize, item),
-      onPanUpdate: (details) =>
-          _onOverlayKnobPan(details.localPosition, knobSize, item),
-      onTapDown: (details) =>
-          _onOverlayKnobPan(details.localPosition, knobSize, item),
-      child: SizedBox(
-        width: knobSize,
-        height: knobSize,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            CustomPaint(
-              size: const Size(knobSize, knobSize),
-              painter: AngleKnobPainter(
-                angleInDegrees: item.rotation,
-                activeColor: yellow,
-              ),
-            ),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => _showOverlayAngleInputDialog(item),
-              onDoubleTap: () {
-                setState(() {
-                  item.rotation = 0.0;
-                });
-                plainToast(msg: "Overlay rotation reset to 0°");
-              },
-              child: Container(
-                width: 78.r,
-                height: 78.r,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Colors.black.withValues(alpha: 0.55),
-                  border: Border.all(color: Colors.white24, width: 1.5),
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          "${item.rotation.round()}",
-                          style: GoogleFonts.outfit(
-                            color: Colors.white,
-                            fontSize: 18.sp,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        Text(
-                          "°",
-                          style: TextStyle(
-                            color: yellow,
-                            fontSize: 14.sp,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      "TAP TO EDIT",
-                      style: GoogleFonts.lato(
-                        color: Colors.white54,
-                        fontSize: 7.sp,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _onOverlayKnobPan(
-    Offset localPosition,
-    double size,
-    EditorOverlayItem item,
-  ) {
-    final center = Offset(size / 2, size / 2);
-    final dx = localPosition.dx - center.dx;
-    final dy = localPosition.dy - center.dy;
-    double rad = atan2(dy, dx) + (pi / 2);
-    if (rad < 0) rad += 2 * pi;
-    double deg = (rad * 180 / pi) % 360.0;
-    if (deg < 0) deg += 360.0;
-    setState(() {
-      item.rotation = deg;
-    });
-  }
-
-  Future<void> _showOverlayAngleInputDialog(EditorOverlayItem item) async {
-    final controller = TextEditingController(text: "${item.rotation.round()}");
-    final result = await showDialog<double>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF222228),
-        shape: RoundedRectangleBorder(borderRadius: allradius(16.r)),
-        title: Text(
-          "Enter Overlay Angle (0° - 360°)",
-          style: GoogleFonts.outfit(
-            color: Colors.white,
-            fontSize: 16.sp,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          style: GoogleFonts.outfit(color: Colors.white, fontSize: 18.sp),
-          decoration: const InputDecoration(
-            hintText: "0 - 360",
-            suffixText: "°",
-            suffixStyle: TextStyle(color: yellow, fontWeight: FontWeight.bold),
-            hintStyle: TextStyle(color: Colors.white30),
-            enabledBorder: UnderlineInputBorder(
-              borderSide: BorderSide(color: Colors.white24),
-            ),
-            focusedBorder: UnderlineInputBorder(
-              borderSide: BorderSide(color: yellow, width: 2),
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(
-              "Cancel",
-              style: TextStyle(color: Colors.white60, fontSize: 13.sp),
-            ),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: yellow,
-              foregroundColor: Colors.black,
-              shape: RoundedRectangleBorder(borderRadius: allradius(8.r)),
-            ),
-            onPressed: () {
-              final text = controller.text.trim();
-              final val = double.tryParse(text);
-              if (val != null) {
-                final normalized = ((val % 360.0) + 360.0) % 360.0;
-                Navigator.pop(ctx, normalized);
-              } else {
-                Navigator.pop(ctx);
-              }
-            },
-            child: const Text("Apply"),
-          ),
-        ],
-      ),
-    );
-
-    if (result != null && mounted) {
-      setState(() {
-        item.rotation = result;
-      });
-    }
-  }
+  Widget _buildOverlayRotationKnob(EditorOverlayItem item) => RotationKnob(
+    angle: item.rotation,
+    onChanged: (value) => setState(() => item.rotation = value),
+    overlay: true,
+  );
 
   Future<void> _showAddOrEditTextDialog({
     EditorOverlayItem? existingItem,
@@ -3375,260 +2938,6 @@ class _ImagesEditorPageState extends State<ImagesEditorPage> {
           ),
         ),
       ],
-    );
-  }
-
-  Widget _buildCircularAngleKnob() {
-    const knobSize = 210.0;
-
-    return GestureDetector(
-      onPanStart: (details) => _onKnobPan(details.localPosition, knobSize),
-      onPanUpdate: (details) => _onKnobPan(details.localPosition, knobSize),
-      onTapDown: (details) => _onKnobPan(details.localPosition, knobSize),
-      child: SizedBox(
-        width: knobSize,
-        height: knobSize,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            CustomPaint(
-              size: const Size(knobSize, knobSize),
-              painter: AngleKnobPainter(
-                angleInDegrees: _rotationAngle,
-                activeColor: yellow,
-              ),
-            ),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _showAngleInputDialog,
-              onDoubleTap: () {
-                setState(() {
-                  _rotationAngle = 0.0;
-                });
-                plainToast(msg: "Rotation reset to 0°");
-              },
-              child: Container(
-                width: 78.r,
-                height: 78.r,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Colors.black.withValues(alpha: 0.45),
-                  border: Border.all(color: Colors.white12, width: 1),
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          "${_rotationAngle.round()}",
-                          style: GoogleFonts.outfit(
-                            color: Colors.white,
-                            fontSize: 18.sp,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        Text(
-                          "°",
-                          style: TextStyle(
-                            color: yellow,
-                            fontSize: 14.sp,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      "TAP TO EDIT",
-                      style: GoogleFonts.lato(
-                        color: Colors.white54,
-                        fontSize: 7.sp,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showAngleInputDialog() async {
-    final controller = TextEditingController(text: "${_rotationAngle.round()}");
-    final result = await showDialog<double>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF222228),
-        shape: RoundedRectangleBorder(borderRadius: allradius(16.r)),
-        title: Text(
-          "Enter Angle (0° - 360°)",
-          style: GoogleFonts.outfit(
-            color: Colors.white,
-            fontSize: 16.sp,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          style: GoogleFonts.outfit(color: Colors.white, fontSize: 18.sp),
-          decoration: const InputDecoration(
-            hintText: "0 - 360",
-            suffixText: "°",
-            suffixStyle: TextStyle(color: yellow, fontWeight: FontWeight.bold),
-            hintStyle: TextStyle(color: Colors.white30),
-            enabledBorder: UnderlineInputBorder(
-              borderSide: BorderSide(color: Colors.white24),
-            ),
-            focusedBorder: UnderlineInputBorder(
-              borderSide: BorderSide(color: yellow, width: 2),
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(
-              "Cancel",
-              style: TextStyle(color: Colors.white60, fontSize: 13.sp),
-            ),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: yellow,
-              foregroundColor: Colors.black,
-              shape: RoundedRectangleBorder(borderRadius: allradius(8.r)),
-            ),
-            onPressed: () {
-              final text = controller.text.trim();
-              final val = double.tryParse(text);
-              if (val != null) {
-                final normalized = ((val % 360.0) + 360.0) % 360.0;
-                Navigator.pop(ctx, normalized);
-              } else {
-                Navigator.pop(ctx);
-              }
-            },
-            child: const Text("Apply"),
-          ),
-        ],
-      ),
-    );
-
-    if (result != null && mounted) {
-      setState(() {
-        _rotationAngle = result;
-      });
-    }
-  }
-
-  void _onKnobPan(Offset localPosition, double size) {
-    final center = Offset(size / 2, size / 2);
-    final dx = localPosition.dx - center.dx;
-    final dy = localPosition.dy - center.dy;
-    double rad = atan2(dy, dx) + (pi / 2);
-    if (rad < 0) rad += 2 * pi;
-    double deg = (rad * 180 / pi) % 360.0;
-    if (deg < 0) deg += 360.0;
-    setState(() {
-      _rotationAngle = deg;
-    });
-  }
-
-  Widget _buildSliderRow(
-    String label,
-    IconData icon,
-    double value,
-    ValueChanged<double> onChanged,
-  ) {
-    final isZero = value.round() == 0;
-    final isPos = value > 0;
-    final dynamicColor = isZero
-        ? Colors.white70
-        : isPos
-        ? yellow
-        : Colors.amberAccent;
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 12, bottom: 10),
-      child: Row(
-        children: [
-          Icon(icon, size: 16.r, color: dynamicColor),
-          SizedBox(width: 8.w),
-          SizedBox(
-            width: 78.w,
-            child: Text(
-              label,
-              style: GoogleFonts.lato(
-                color: isZero ? Colors.white70 : Colors.white,
-                fontSize: 11.sp,
-                fontWeight: isZero ? FontWeight.normal : FontWeight.w600,
-              ),
-            ),
-          ),
-          Expanded(
-            child: GestureDetector(
-              onDoubleTap: () {
-                onChanged(0.0);
-              },
-              child: SliderTheme(
-                data: SliderThemeData(
-                  trackHeight: 3.5,
-                  trackShape: const CenteredSliderTrackShape(
-                    positiveColor: yellow,
-                    negativeColor: Colors.amberAccent,
-                    inactiveColor: Colors.white24,
-                  ),
-                  thumbShape: const RoundSliderThumbShape(
-                    enabledThumbRadius: 5.5,
-                    elevation: 1.0,
-                    pressedElevation: 3.0,
-                  ),
-                  overlayShape: const RoundSliderOverlayShape(
-                    overlayRadius: 12.0,
-                  ),
-                  thumbColor: dynamicColor,
-                  overlayColor: dynamicColor.withValues(alpha: 0.2),
-                ),
-                child: Slider(
-                  value: value,
-                  min: -50.0,
-                  max: 50.0,
-                  onChanged: onChanged,
-                ),
-              ),
-            ),
-          ),
-          GestureDetector(
-            onTap: () {
-              if (!isZero) onChanged(0.0);
-            },
-            child: SizedBox(
-              width: 34.w,
-              child: Text(
-                isZero
-                    ? "0"
-                    : isPos
-                    ? "+${value.round()}"
-                    : "${value.round()}",
-                textAlign: TextAlign.end,
-                style: GoogleFonts.outfit(
-                  color: dynamicColor,
-                  fontSize: 11.sp,
-                  fontWeight: isZero ? FontWeight.normal : FontWeight.bold,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 

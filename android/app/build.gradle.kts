@@ -10,7 +10,7 @@ plugins {
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 
 android {
@@ -38,7 +38,7 @@ android {
             val storeFileProp = keystoreProperties.getProperty("storeFile")
             val storePasswordProp = keystoreProperties.getProperty("storePassword")
 
-            if (storeFileProp != null && file(storeFileProp).exists()) {
+            if (!storeFileProp.isNullOrBlank() && file(storeFileProp).isFile) {
                 keyAlias = keyAliasProp
                 keyPassword = keyPasswordProp
                 storeFile = file(storeFileProp)
@@ -49,12 +49,7 @@ android {
 
     buildTypes {
         release {
-            val releaseSigning = signingConfigs.getByName("release")
-            signingConfig = if (releaseSigning.storeFile != null) {
-                releaseSigning
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }
@@ -67,4 +62,22 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+// Keep debug builds usable without local signing secrets. Fail before packaging
+// a release, including when requested through an aggregate Gradle task.
+val missingSigningKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    .filter { keystoreProperties.getProperty(it).isNullOrBlank() }
+val missingKeystore = keystoreProperties.getProperty("storeFile")
+    ?.takeIf { it.isNotBlank() }?.let { !file(it).isFile } ?: true
+val checkReleaseSigning = tasks.register("checkReleaseSigning") {
+    doLast {
+        check(missingSigningKeys.isEmpty()) {
+            "Missing release signing settings in android/key.properties: $missingSigningKeys"
+        }
+        check(!missingKeystore) { "Release keystore not found. Check storeFile in android/key.properties." }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(checkReleaseSigning)
 }

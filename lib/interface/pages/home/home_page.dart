@@ -6,27 +6,20 @@
  * You may obtain a copy of the License at https://polyformproject.org/licenses/noncommercial/1.0.0
  */
 
-import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
 import 'package:community_material_icon/community_material_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:gap/gap.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:hive_flutter/hive_flutter.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:pdfhawk/data/class/p_d_f_hawk_icons_icons.dart';
-import 'package:pdfhawk/data/models/writer_document_model.dart';
 import 'package:pdfhawk/data/res/theme.dart';
-import 'package:path/path.dart' as p;
 import 'package:pdfhawk/interface/pages/home/widgets/recent_files.dart';
 import 'package:pdfhawk/interface/pages/home/Sheets/settings_page.dart';
 import 'package:pdfhawk/interface/pages/home/Sheets/create_prompt_bottom_sheet.dart';
 import 'package:pdfhawk/interface/pages/home/Sheets/edit_tools_bottom_sheet.dart';
 import 'package:pdfhawk/interface/globals/glass_grid_tile_button.dart';
 import 'package:pdfhawk/data/res/utils.dart';
-import 'package:pdfhawk/logic/services/hawk_crypto_service.dart';
+import 'package:pdfhawk/logic/services/writer_recovery.dart';
 import 'package:pdfhawk/interface/pages/home/widgets/quick_access_view.dart';
 import 'package:pdfhawk/interface/pages/home/widgets/all_documents_card.dart';
 
@@ -186,57 +179,9 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _checkAutoSavedWriterSession() async {
     try {
-      Map<String, dynamic>? jsonMap;
-      final box = Hive.box('pdfhawk_box');
-      final draftData = box.get('ongoing_writer_session');
-      if (draftData != null) {
-        if (draftData is Map) {
-          jsonMap = Map<String, dynamic>.from(draftData);
-        } else if (draftData is String) {
-          jsonMap = jsonDecode(draftData) as Map<String, dynamic>;
-        }
-      }
-
-      final dir = await getApplicationDocumentsDirectory();
-      final legacyFile = File("${dir.path}/auto_save_writer.json");
-      if (jsonMap == null && await legacyFile.exists()) {
-        final jsonStr = await legacyFile.readAsString();
-        jsonMap = jsonDecode(jsonStr) as Map<String, dynamic>;
-      }
-
-      if (jsonMap != null) {
-        final doc = WriterDocumentModel.fromJson(jsonMap);
-        final bool hasContent =
-            doc.overlays.isNotEmpty ||
-            (doc.quillDeltaJson.isNotEmpty &&
-                doc.quillDeltaJson != "[]" &&
-                doc.quillDeltaJson != '[{"insert":"\\n"}]');
-
-        if (hasContent) {
-          final docName = "AutoSaved_${DateTime.now().millisecondsSinceEpoch}";
-          final savedHawkFile = await HawkCryptoService.saveHawkFile(
-            docName,
-            jsonMap,
-          );
-
-          await box.delete('ongoing_writer_session');
-          if (await legacyFile.exists()) {
-            await legacyFile.delete();
-          }
-
-          plainToast(
-            msg:
-                "Saved unsaved session to storage as '${p.basename(savedHawkFile.path)}'",
-          );
-        } else {
-          await box.delete('ongoing_writer_session');
-          if (await legacyFile.exists()) {
-            await legacyFile.delete();
-          }
-        }
-      }
-    } catch (e) {
-      debugPrint("Failed auto-save background recovery: $e");
+      await WriterRecovery.migrateLegacy();
+    } catch (_) {
+      if (mounted) plainToast(msg: 'Your previous draft could not be migrated. It was kept for recovery.');
     }
   }
 }

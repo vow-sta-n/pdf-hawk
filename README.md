@@ -1,129 +1,66 @@
-# PDF Hawk: Modern PDF Reader, Writer, Editor & Scanner
+# PDF Hawk
 
-<div align="center">
+PDF Hawk is a Flutter app for reading, editing, creating and scanning documents on Android. PDF processing runs on the device.
 
-[![Google Play](https://img.shields.io/badge/Google_Play-PDF_Hawk-34A853?style=for-the-badge&logo=google-play&logoColor=white)](https://play.google.com/store/apps/details?id=com.novaturients.pdfhawk)
-[![Flutter](https://img.shields.io/badge/Flutter-02569B?style=for-the-badge&logo=flutter&logoColor=white)](https://flutter.dev)
-[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-blue.svg?style=for-the-badge)](LICENSE)
+[Google Play](https://play.google.com/store/apps/details?id=com.novaturients.pdfhawk) | [Privacy policy](https://novaturients.in/community/pdfhawk/policy) | [Novaturients](https://www.novaturients.in) | [Dependency guide](docs/dependencies.md)
 
-**A fast, modern, and privacy-first PDF utility app for reading, writing, editing, converting, scanning, and organizing documents locally on your device.**
+## What you can do
 
-[**Download on Google Play Store**](https://play.google.com/store/apps/details?id=com.novaturients.pdfhawk)
+- Read PDFs in single-page or two-page views, scroll horizontally or vertically, and jump using thumbnails. Text selection requires a text layer. A scanned image alone does not provide selectable text.
+- Highlight, draw, add shapes and images, reorder pages, insert blank pages, merge, split and compress PDFs.
+- Scan pages with the camera, edit images and combine photos into a PDF.
+- Write rich text, save editable `.hawk` drafts and export to PDF. DOCX import and document previews simplify formatting. Check the result before sharing.
 
-</div>
+## Files and permissions
 
----
+You can skip permissions during setup and open individual PDFs through Android. To scan across shared folders, enable **Device-wide browsing** in Settings. This requests all-files access (`MANAGE_EXTERNAL_STORAGE`) on Android 11 and later, or storage permission on earlier Android versions. Automatic scans only check existing access. Camera access is for scanning, and gallery access is for choosing photos.
 
-## 🎯 About PDF Hawk
+By default PDF Hawk tries `Documents/PDFHawk` and falls back to app-specific storage. Drafts use the `HawkDocuments` subfolder. You can change the PDF and draft destinations in Settings. For a file opened as a temporary copy from another app, use **Save As** to keep your changes. Android can clear cached copies.
 
-**PDF Hawk** is an all-in-one document workspace designed for speed, flexibility, and absolute privacy. Built with Flutter, it delivers a suite of document management tools without requiring cloud accounts, subscriptions, or external servers. All rendering, editing, conversion, and cryptographic operations occur 100% locally on your device.
+New `.hawk` saves embed images and keep existing files by adding a number to duplicate names. Writer keeps separate recovery drafts on Android under **Scan/Create**. These use Android Keystore and are local to this installation. Saving an editable copy or discarding the session removes its recovery record. Exporting a PDF keeps it. A portable `.hawk` file uses the existing document format and is not password-protected.
 
----
+Image edits create separate copies. Reader sharing includes current annotations. Merged, split or reordered copies can lose interactive features such as links, forms and bookmarks. Keep the source files.
 
-## ✨ Key Features
+The app bundles its UI fonts for offline use. Files you share, links you open and cloud-backed file pickers can involve other apps or services.
 
-- 📖 **High-Performance PDF Reader**
-  - Instant page rendering with pinch-to-zoom and multi-level zoom controls
-  - Vertical and horizontal reading modes
-  - Thumbnail previews, page bookmarking, and quick jump navigation
+## Run on Android
 
-- ✍️ **Rich Document Writer & Editor**
-  - Full-featured rich text editing powered by Quill delta formatting
-  - Convert DOCX templates directly into editable documents
-  - Custom typography, headers, checklists, colors, and embedded media
-  - Instant one-tap export to standardized PDF documents
+Use Flutter **3.44.2** with Dart **3.12.2** to match [CI](.github/workflows/flutter.yml). The [package constraints](pubspec.yaml) require Flutter 3.44.0 or newer and Dart `^3.12.1`. Install JDK 17 and Android SDK Platform 36. With the pinned Flutter SDK the [Android build](android/app/build.gradle.kts) targets API 36 and requires a device or emulator running API 24 or later.
 
-- 🛠️ **Master PDF Page Operations**
-  - **Split**: Extract specific page ranges or split PDFs into individual documents
-  - **Merge**: Combine multiple PDF files into a single unified document with custom sequencing
-  - **Rearrange & Reorder**: Interactive drag-and-drop page grid to reorder, rotate, duplicate, or delete pages
+```sh
+git clone https://github.com/vow-sta-n/pdf-hawk.git
+cd pdf-hawk
+flutter doctor -v
+flutter pub get --enforce-lockfile
+flutter devices
+flutter run
+```
 
-- 🔄 **Document & Image Converter**
-  - Convert image collections (PNG, JPEG, WebP) directly into multi-page PDFs
-  - Import and parse Microsoft Word (`.docx`) documents
-  - Export PDF pages to crisp, high-resolution image files
+Debug builds work without release keys.
 
-- 📷 **Built-in Document Scanner**
-  - Real-time hardware camera with level gauge and tilt stabilization indicators
-  - Multi-page continuous capture mode
-  - Image cropping, perspective optimization, and contrast enhancement
+## Check a change
 
-- 🖋️ **Digital Signatures & Annotations**
-  - Smooth vector signature pad to sign documents on the go
-  - Stamp and position saved signatures directly onto PDF pages
+```sh
+flutter analyze --no-pub
+flutter test --no-pub
+```
 
-- 🎨 **Dynamic Themes & Custom Palettes**
-  - Full support for both **Dark Mode** and **Light Mode**
-  - Dynamic primary accent color picker with live app-wide theme updating
-  - Material 3 design system
+For reader, image or PDF performance work, run the [large-document benchmark](benchmark/large_documents.dart) separately.
 
-- 🔒 **Privacy by Design**
-  - Zero telemetry, cloud uploads, or data harvesting
-  - Works entirely offline
+```sh
+flutter test --no-pub -r expanded benchmark/large_documents.dart
+```
 
----
+Compare runs on the same machine. The heartbeat gap measures delays on the test isolate and peak RSS covers the test process. Measure frame timing and memory on an Android device before drawing conclusions about the app.
 
-## 🛠️ Built With
+## Build a signed release
 
-- **Framework**: [Flutter](https://flutter.dev/) (Dart 3.x)
-- **PDF Engine & Rendering**: `pdfx`, `pdf`, `pdf_render_plus`
-- **Rich Text Editor**: `flutter_quill`
-- **Camera & Sensors**: `camera`, `sensors_plus`, `image`
-- **Local Storage**: `hive`, `hive_flutter`, `shared_preferences`
-- **UI & Aesthetics**: `flutter_screenutil`, `google_fonts`, `community_material_icon`
+Copy [android/key.properties.example](android/key.properties.example) to `android/key.properties`. Set `storeFile` relative to `android/app`, along with `storePassword`, `keyAlias` and `keyPassword`. Keep the properties file and keystore private. The release build checks for missing settings and the keystore before packaging.
 
----
+```sh
+flutter build appbundle --release
+```
 
-## 🚀 Getting Started
+## License
 
-### Prerequisites
-
-- [Flutter SDK](https://flutter.dev/docs/get-started/install) (3.12+ or latest stable)
-- Android Studio / VS Code with Flutter and Dart extensions
-- Android device or emulator (API level 21+)
-
-### Installation
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/vow-sta-n/pdf-hawk.git
-   cd pdf-hawk
-   ```
-
-2. **Install dependencies**:
-   ```bash
-   flutter pub get
-   ```
-
-3. **Run the application**:
-   ```bash
-   flutter run
-   ```
-
-4. **Run unit tests**:
-   ```bash
-   flutter test
-   ```
-
----
-
-## 📄 License
-
-PDF Hawk is distributed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
-
-### License Summary
-
-- **Permitted Use**: You are free to view, modify, and run this software for **personal, research, educational, hobby, and other noncommercial purposes**.
-- **Commercial Use Restriction**: Using this software (or derivatives of it) as part of a commercial product, selling it on app stores, providing paid services with it, or using it for business profit is prohibited without an explicit commercial license from the licensor.
-- **Copyright**: © 2026 Van Stan / Novaturients. All rights reserved.
-
-For details, please review the complete terms in the [LICENSE](LICENSE) file or visit [PolyForm Project](https://polyformproject.org/licenses/noncommercial/1.0.0/).
-
----
-
-## 🌐 Links & Contact
-
-- **Website**: [www.novaturients.in](https://www.novaturients.in)
-- **GitHub**: [github.com/vow-sta-n/pdf-hawk](https://github.com/vow-sta-n/pdf-hawk)
-- **Google Play**: [PDF Hawk on Play Store](https://play.google.com/store/apps/details?id=com.novaturients.pdfhawk)
-- **Privacy Policy**: [Novaturients Community Privacy Policy](https://www.novaturients.in/community/pdfhawk/privacy_policy)
+Copyright 2026 Van Stan / Novaturients. See the [PolyForm Noncommercial License 1.0.0](LICENSE). Third-party code and [bundled fonts](assets/fonts/ui/) have their own license notices.

@@ -99,7 +99,9 @@ Future<bool> processImageEditsIsolate(ImageEditParams params) async {
       decoded = img.adjustColor(decoded, saturation: satVal, amount: amountVal);
     }
 
-    final encoded = img.encodeJpg(decoded, quality: 90);
+    final encoded = params.outputPath.toLowerCase().endsWith('.png')
+        ? img.encodePng(decoded, level: 3)
+        : img.encodeJpg(decoded, quality: 90);
     final outputFile = File(params.outputPath);
     await outputFile.writeAsBytes(encoded);
     return true;

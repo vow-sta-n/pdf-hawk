@@ -36,7 +36,7 @@ class PdfPageViewItem extends StatefulWidget {
   final Function(DrawingPath, Color) onUpdateAnnotationColor;
   final List<Color> availableColors;
   final File? fallbackPdfFile;
-  final Function(DrawingPath)? onAddDrawing;
+  final ValueChanged<List<DrawingPath>> onAddDrawings;
   final VoidCallback? onOpenExtractText;
   final TransformationController? transformationController;
 
@@ -64,7 +64,7 @@ class PdfPageViewItem extends StatefulWidget {
     required this.onUpdateAnnotationColor,
     this.availableColors = const [],
     this.fallbackPdfFile,
-    this.onAddDrawing,
+    required this.onAddDrawings,
     this.onOpenExtractText,
     this.transformationController,
   });
@@ -74,6 +74,16 @@ class PdfPageViewItem extends StatefulWidget {
 }
 
 class _PdfPageViewItemState extends State<PdfPageViewItem> {
+  // Pointer events can arrive before the parent rebuilds the preview.
+  List<Offset> _stroke = [];
+  late final Future<void>? _size =
+      widget.pageModel.width > 0 && widget.pageModel.height > 0
+      ? null
+      : PdfHelper.resolvePageSize(
+          widget.pageModel,
+          fallbackPdfFile: widget.fallbackPdfFile,
+        );
+
   final GlobalKey<PdfSelectableTextLayerState> _textLayerKey =
       GlobalKey<PdfSelectableTextLayerState>();
 
@@ -351,16 +361,12 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
     double widgetHeight,
     PdfPageModel pageModel,
   ) {
-    final itemW = (item.width * widgetWidth).clamp(0.0, widgetWidth);
-    final itemH = (item.height * widgetHeight).clamp(0.0, widgetHeight);
-    final itemLeft = ((item.position.dx * widgetWidth) - (itemW / 2)).clamp(
-      0.0,
-      widgetWidth - itemW,
+    final frame = item.bounds(
+      Size(widgetWidth, widgetHeight),
+      scale: widgetWidth / pageModel.width,
     );
-    final itemTop = ((item.position.dy * widgetHeight) - (itemH / 2)).clamp(
-      0.0,
-      widgetHeight - itemH,
-    );
+    final itemW = frame.width, itemH = frame.height;
+    final itemLeft = frame.left, itemTop = frame.top;
 
     Widget content;
     if (item.type == ElementType.image && item.imagePath != null) {
@@ -375,7 +381,7 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
           shapeType: item.shapeType,
           fillColor: item.isFilled ? item.fillColor : Colors.transparent,
           borderColor: item.strokeColor,
-          borderWidth: item.strokeWidth,
+          borderWidth: item.strokeWidth * widgetWidth / pageModel.width,
           isFilled: item.isFilled,
         ),
       );
@@ -605,6 +611,22 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
   @override
   Widget build(BuildContext context) {
     final pageModel = widget.pageModel;
+    if (_size == null) return _page(pageModel);
+    return FutureBuilder<void>(
+      future: _size,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const Center(child: Text('Could not load page'));
+        }
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        return _page(pageModel);
+      },
+    );
+  }
+
+  Widget _page(PdfPageModel pageModel) {
     return Center(
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: 4.w, vertical: 2.h),
@@ -655,7 +677,6 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
                     Positioned.fill(
                       child: widget.buildPageBackground(pageModel),
                     ),
-
 
                     // Canvas paint annotations overlay
                     Positioned.fill(
@@ -744,7 +765,8 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
                                     widget.onSelectAnnotation(pageModel, null);
                                   }
                                 } else {
-                                  widget.onDrawingStarted([localPos]);
+                                  _stroke = [localPos];
+                                  widget.onDrawingStarted(_stroke);
                                 }
                               }
                             : null,
@@ -773,13 +795,20 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
                                     });
                                   }
                                 } else {
-                                  widget.onDrawingUpdated([
-                                    ...widget.currentPoints,
-                                    localPos,
-                                  ]);
+                                  _stroke.add(localPos);
+                                  widget.onDrawingUpdated(_stroke);
                                 }
                               }
                             : null,
+                        onPanCancel:
+                            widget.activeTool != EditorTool.pen &&
+                                widget.activeTool != EditorTool.highlighter
+                            ? null
+                            : () {
+                                if (_stroke.isEmpty) return;
+                                _stroke = [];
+                                widget.onDrawingEnded();
+                              },
                         onPanEnd:
                             (widget.activeTool == EditorTool.pen ||
                                 widget.activeTool == EditorTool.highlighter ||
@@ -787,17 +816,18 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
                             ? (details) {
                                 if (widget.activeTool == EditorTool.select) {
                                   widget.onAnnotationMoved();
-                                } else if (widget.currentPoints.isNotEmpty) {
-                                  pageModel.drawings.add(
+                                } else if (_stroke.isNotEmpty) {
+                                  widget.onAddDrawings([
                                     DrawingPath(
-                                      points: List.from(widget.currentPoints),
+                                      points: _stroke,
                                       color: widget.selectedColor,
                                       strokeWidth: widget.strokeWidth,
                                       isHighlighter:
                                           widget.activeTool ==
                                           EditorTool.highlighter,
                                     ),
-                                  );
+                                  ]);
+                                  _stroke = [];
                                   widget.onDrawingEnded();
                                 } else {
                                   widget.onDrawingEnded();
@@ -826,29 +856,11 @@ class _PdfPageViewItemState extends State<PdfPageViewItem> {
                               widget.transformationController,
                           isSelectionEnabled:
                               widget.activeTool == EditorTool.view,
-                          onHighlightText: (bounds, text) {
-                            final strokeY = bounds.center.dy;
-                            final path = DrawingPath(
-                              points: [
-                                Offset(bounds.left, strokeY),
-                                Offset(bounds.right, strokeY),
-                              ],
-                              color: const Color(
-                                0xFFFFEB3B,
-                              ).withValues(alpha: 0.5),
-                              strokeWidth: bounds.height > 0
-                                  ? bounds.height
-                                  : 14.0,
-                              isHighlighter: true,
-                            );
-                            if (widget.onAddDrawing != null) {
-                              widget.onAddDrawing!(path);
-                            } else {
-                              setState(() {
-                                pageModel.drawings.add(path);
-                              });
-                              widget.onAnnotationMoved();
-                            }
+                          onHighlightText: (lines, vertical) {
+                            widget.onAddDrawings([
+                              for (final line in lines)
+                                DrawingPath.highlight(line, vertical: vertical),
+                            ]);
                           },
                           onOpenExtractText: widget.onOpenExtractText,
                         ),

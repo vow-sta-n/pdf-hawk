@@ -169,18 +169,14 @@ class DeviceDocumentsService {
     _safeSetScanning(true);
 
     try {
-      // 1. Check/request permission
+      // Automatic scans must not open the Android permissions screen.
       final hasPermission =
           await FolderStorageService.isStoragePermissionGranted();
-      if (!hasPermission && Platform.isAndroid) {
-        // Attempt quick permission check without blocking UI
-        FolderStorageService.ensureStoragePermission();
-      }
 
       final Set<String> targetDirectories = {};
 
       // 2. Identify search roots
-      if (Platform.isAndroid) {
+      if (Platform.isAndroid && hasPermission) {
         final primaryStorage = Directory('/storage/emulated/0');
         if (primaryStorage.existsSync()) {
           // Add common standard user folders
@@ -242,7 +238,7 @@ class DeviceDocumentsService {
 
       try {
         final downloadsDir = await getDownloadsDirectory();
-        if (downloadsDir != null && downloadsDir.existsSync()) {
+        if (hasPermission && downloadsDir != null && downloadsDir.existsSync()) {
           targetDirectories.add(downloadsDir.path);
         }
       } catch (_) {}

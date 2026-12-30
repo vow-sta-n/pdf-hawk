@@ -6,7 +6,6 @@
  * You may obtain a copy of the License at https://polyformproject.org/licenses/noncommercial/1.0.0
  */
 
-
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:pdfhawk/data/res/utils.dart';
@@ -42,6 +41,10 @@ class ResizeDragWrapper extends StatefulWidget {
 }
 
 class _ResizeDragWrapperState extends State<ResizeDragWrapper> {
+  // Keep the pointer's cumulative displacement even while the fitted
+  // rectangle is pinned to the bottom of a sheet.
+  late Rect _dragRect;
+
   @override
   Widget build(BuildContext context) {
     final handleSize = 12.r;
@@ -91,16 +94,18 @@ class _ResizeDragWrapperState extends State<ResizeDragWrapper> {
               onTap: widget.onTap,
               onDoubleTap: widget.onDoubleTap,
               onLongPress: widget.onLongPress,
+              onPanStart: widget.isSelected
+                  ? (_) => _dragRect = Rect.fromLTWH(
+                      widget.x,
+                      widget.y,
+                      widget.width,
+                      widget.height,
+                    )
+                  : null,
               onPanUpdate: widget.isSelected
                   ? (details) {
-                      widget.onRectChanged(
-                        Rect.fromLTWH(
-                          widget.x + details.delta.dx,
-                          widget.y + details.delta.dy,
-                          widget.width,
-                          widget.height,
-                        ),
-                      );
+                      _dragRect = _dragRect.shift(details.delta);
+                      widget.onRectChanged(_dragRect);
                     }
                   : null,
               child: Container(
@@ -241,4 +246,3 @@ class _ResizeDragWrapperState extends State<ResizeDragWrapper> {
     );
   }
 }
-

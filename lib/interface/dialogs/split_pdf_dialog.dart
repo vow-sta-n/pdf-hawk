@@ -764,7 +764,7 @@ class _SplitPdfDialogState extends State<SplitPdfDialog> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    "Resulting Parts Summary:",
+                    "Split copies may omit forms, links and bookmarks. The original is kept.",
                     style: TextStyle(
                       fontSize: 11.sp,
                       fontWeight: FontWeight.bold,
